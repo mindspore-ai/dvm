@@ -3557,7 +3557,18 @@ void ExtOutOp::Dump(bool verbose, std::ostringstream &oss) {
   }
 }
 
-NDObject *ExtOutOp::Clone(CloneHelper &h) { return new ExtOutOp(h.GetClone(lhs_)); }
+NDObject *ExtOutOp::Clone(CloneHelper &h) {
+  auto *parent = static_cast<CustomOp *>(lhs_);
+  auto *clone = static_cast<CustomOp *>(h.GetClone(lhs_));
+  // A multi-output custom op creates its extra outputs when the parent is cloned.
+  // Consumers must reference those nodes so Normalize updates their shape and dtype.
+  if (clone != parent && parent->xout_ && clone->xout_) {
+    for (int i = 0; i < parent->xout_->out_num; ++i) {
+      if (parent->xout_->data[i] == this) return clone->xout_->data[i];
+    }
+  }
+  return new ExtOutOp(clone);
+}
 
 uint64_t CustomOp::Emit(VectorKernel &k) {
   uint64_t payload_size = EmitEx(insn_ + vCustom::PAYLOAD_OFFSET);

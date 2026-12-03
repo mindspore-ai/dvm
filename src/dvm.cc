@@ -1367,12 +1367,18 @@ DEF_UNARY(UnaryType::kFloor);
 DEF_UNARY(UnaryType::kCeil);
 DEF_UNARY(UnaryType::kTrunc);
 
+static void CheckBitwiseInput(NDObject *input) {
+  if (input->type_id_ != kInt32) DvmException("bitwise operations require int32 tensor inputs");
+}
+
 template <BinaryType op_type, typename L, typename R>
 NDObject *Kernel::Binary(L lhs, R rhs) {
   if constexpr (op_type == kBitwiseAnd || op_type == kBitwiseOr) {
     if (g_system.Arch() != kAiCore_C310) {
       DvmException("int32 bitwise operations currently require C310");
     }
+    if constexpr (std::is_same_v<L, NDObject *>) CheckBitwiseInput(lhs);
+    if constexpr (std::is_same_v<R, NDObject *>) CheckBitwiseInput(rhs);
   }
   if constexpr (op_type == kHpDiv) {
     if (g_system.Arch() != kAiCore_C310) {
@@ -1613,6 +1619,7 @@ static NDObject *Shift(VKernel *kernel, NDObject *input, int count, BinarySOpTyp
     DvmException("shift requires C310");
   }
   if (count < 0 || count > 31) DvmException("shift count must be in [0, 31]");
+  CheckBitwiseInput(input);
   if (count == 0) return input;
   auto obj = new BinaryScalarOp(op, input, EncodeScalar(static_cast<int32_t>(count)));
   kernel->Append(obj);

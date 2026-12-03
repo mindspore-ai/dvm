@@ -332,11 +332,14 @@ def test_f16_tail():
     z = t.load(z_np)
     x_f32 = t.cast(x, "float32")
     add = t.add(t.abs(x_f32), y)
-    selected = t.select(t.greater(add, z), add, y)
+    condition = t.greater(add, z)
+    selected = t.select(condition, add, y)
     out = t.cast(selected, "float16")
     add_expect = np.abs(input_np.astype(np.float32)) + y_np
-    out_expect = np.where(add_expect > z_np, add_expect, y_np).astype(np.float16)
+    condition_expect = add_expect > z_np
+    out_expect = np.where(condition_expect, add_expect, y_np).astype(np.float16)
     t.store_expect(out, out_expect)
+    t.store_expect(condition, condition_expect)
 
     t.codegen()
 
@@ -837,3 +840,67 @@ def test_hpdiv_mixed(mode):
     assert t.check(right, (a.astype(np.float64) / 7.0).astype(np.float32), eps=0)
     assert t.check(left, (7.0 / b.astype(np.float64)).astype(np.float32), eps=0)
     assert np.any(t.output(precise) != t.output(ordinary))
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+@pytest.mark.skipif(dvm.Device.arch() != "AscendC310", reason="VF Fusion only supports C310")
+def test_bit_operations_fuse_with_raw_payloads():
+    dvm.Kernel.set_vf_fusion(1)
+    t = Tester()
+    t.set_passes("VfFusion")
+    words = np.resize(np.array([0x80000000, 0x7fc01234, 1, 0xffffffff], np.uint32), 257)
+    masks = np.arange(words.size, dtype=np.int32)
+    x = t.bitcast(t.load(words.view(np.float32)), dvm.int32)
+    raw = t.store(x)
+    m = t.load(masks)
+    left = t.shift_left(t.bitwise_or(x, 3), 4)
+    right = t.shift_right(t.bitwise_and(x, -2), 7)
+    y = t.bitwise_or(t.bitwise_and(left, m), right)
+    out = t.store(t.bitcast(y, dvm.float32))
+    t.run()
+    dump = t.dump()
+    assert "Custom" in dump
+    assert all(op not in dump for op in ("Bitcast(", "ShiftLeft<", "ShiftRight<", "BitwiseAnd", "BitwiseOr"))
+    np.testing.assert_array_equal(t.output(raw).view(np.uint32), words)
+    a = words.view(np.int32)
+    expected = (((a | 3) << 4) & masks) | ((a & -2) >> 7)
+    np.testing.assert_array_equal(t.output(out).view(np.int32), expected)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+@pytest.mark.skipif(dvm.Device.arch() != "AscendC310", reason="VF Fusion only supports C310")
+def test_half_bitcast_fusion_preserves_lanes():
+    dvm.Kernel.set_vf_fusion(1)
+    t = Tester()
+    t.set_passes("VfFusion")
+    words = np.resize(np.array([0x8000, 0x3f81, 0xc080, 0x4080], np.uint16), 257)
+    x = t.load([words.size], dvm.bfloat16)
+    t.input(x, words.view(np.float16))
+    half = t.bitcast(x, dvm.float16)
+    out = t.store(t.bitcast(t.abs(half), dvm.bfloat16))
+    t.run()
+    dump = t.dump()
+    assert "Custom" in dump and "Bitcast(" not in dump
+    np.testing.assert_array_equal(t.output(out).view(np.uint16), words & 0x7fff)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+@pytest.mark.skipif(dvm.Device.arch() != "AscendC310", reason="VF Fusion only supports C310")
+def test_clone_dynamic_bitcast_outputs():
+    dvm.Kernel.set_vf_fusion(1)
+    t = Tester("vector:dyn", use_pass_opt=True)
+    x = t.load([-1], dvm.float32)
+    bits = t.bitcast(x, dvm.int32)
+    raw = t.store(bits)
+    magnitude = t.store(t.bitcast(t.bitwise_and(bits, 0x7fffffff), dvm.float32))
+    t.input(x, np.arange(17, dtype=np.float32))
+    t.run()
+    assert "Custom" in t.dump()
+
+    clone = Tester("vector:dyn", use_pass_opt=True)
+    xx, rr, mm = clone.clone(t, [x, raw, magnitude])
+    values = -np.arange(257, dtype=np.float32)
+    clone.input(xx, values)
+    clone.run()
+    np.testing.assert_array_equal(clone.output(rr), values.view(np.int32))
+    np.testing.assert_array_equal(clone.output(mm).view(np.uint32), np.abs(values).view(np.uint32))

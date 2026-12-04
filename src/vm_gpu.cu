@@ -154,6 +154,10 @@ __device__ __forceinline__ float BF16ToF32(uint16_t v) {
 
 __device__ __forceinline__ uint16_t F32ToBF16(float v) {
   uint32_t u = __float_as_uint(v);
+  // Rounding a NaN payload as an integer can carry into the sign bit or truncate it to infinity.
+  if ((u & 0x7fffffffu) > 0x7f800000u) {
+    return 0x7fc0u;
+  }
   uint32_t lsb = (u >> 16) & 1u;
   u += 0x7fffu + lsb;
   return static_cast<uint16_t>(u >> 16);
@@ -270,6 +274,9 @@ struct LogOp {
 struct ExpOp {
   __device__ __forceinline__ float operator()(float a) const { return expf(a); }
 };
+struct TanhOp {
+  __device__ __forceinline__ float operator()(float a) const { return tanhf(a); }
+};
 struct RoundOp {
   __device__ __forceinline__ float operator()(float a) const { return nearbyintf(a); }
 };
@@ -345,6 +352,27 @@ __device__ __forceinline__ bool CompareValue(T a, T b, int type) {
       return a <= b;
     default:
       return false;
+  }
+}
+
+__device__ __forceinline__ void FmaOp(VmCtx &ctx, const vFma &op) {
+  float *dst = UBPtr<float>(ctx, NarrowU32(op.xd));
+  const float *lhs = UBCPtr<float>(ctx, NarrowU32(op.xn));
+  const float *rhs = UBCPtr<float>(ctx, NarrowU32(op.xm));
+  const auto count = NarrowU32(op.count);
+  const auto fma = [negate = op.negate_product](float a, float b, float c) {
+    return __fmaf_rn(negate ? -a : a, b, c);
+  };
+  if (op.mode == vFma::kTensors) {
+    const float *addend = UBCPtr<float>(ctx, op.operand);
+    ParallelFor(count, [&](uint32_t i) { dst[i] = fma(lhs[i], rhs[i], addend[i]); });
+  } else {
+    const float scalar = __uint_as_float(op.operand);
+    if (op.mode == vFma::kScalarAddend) {
+      ParallelFor(count, [&](uint32_t i) { dst[i] = fma(lhs[i], rhs[i], scalar); });
+    } else {
+      ParallelFor(count, [&](uint32_t i) { dst[i] = fma(lhs[i], scalar, rhs[i]); });
+    }
   }
 }
 
@@ -1541,13 +1569,148 @@ __device__ __forceinline__ void RunOp(VmCtx &ctx, uint64_t *pc, uint64_t head, u
     case F_ATOMICCUM:
       AtomicCumOp(ctx, pc, head, tile_idx, is_begin);
       break;
+    case F_FMA: {
+      vFma op;
+      vFma::Decode(pc, head, op);
+      FmaOp(ctx, op);
+      break;
+    }
+    case F_TANH: {
+      vUnary op;
+      vUnary::Decode(pc, head, op);
+      UnaryOp<F32Tag>(ctx, NarrowU32(op.xd), NarrowU32(op.xn), NarrowU32(op.count), TanhOp{});
+      break;
+    }
     default:
       TrapUnsupported(id, head, pc);
       break;
   }
 }
 
+struct alignas(kPointwiseLanes * sizeof(float)) PointwiseValues {
+  float v[kPointwiseLanes];
+};
+
+__device__ __forceinline__ PointwiseValues Splat(float scalar) {
+  PointwiseValues result;
+#pragma unroll
+  for (uint32_t i = 0; i < kPointwiseLanes; ++i) result.v[i] = scalar;
+  return result;
+}
+
+struct PointwiseIndex {
+  uint32_t dense, row, column;
+};
+
+struct PointwiseTemporaries {
+  PointwiseValues previous;
+  PointwiseValues saved[kPointwiseSaved];
+
+  __device__ __forceinline__ PointwiseValues Read(const PointwiseOperand &operand, PointwiseIndex at) const {
+    switch (operand.source) {
+      case Source::Dense:
+        return *reinterpret_cast<const PointwiseValues *>(operand.address + at.dense);
+      case Source::Column:
+        return *reinterpret_cast<const PointwiseValues *>(operand.address + at.column);
+      case Source::Row:
+        return Splat(operand.address[at.row]);
+      case Source::Scalar:
+        return Splat(*operand.address);
+      case Source::Immediate:
+        return Splat(operand.literal);
+      case Source::Previous:
+        return previous;
+      case Source::Saved:
+        // Constant indices let the compiler keep the temporaries in registers.
+#pragma unroll
+        for (uint32_t i = 0; i < kPointwiseSaved; ++i) {
+          if (operand.slot == i) return saved[i];
+        }
+    }
+    __builtin_unreachable();
+  }
+
+  __device__ __forceinline__ void Save(int slot) {
+#pragma unroll
+    for (int i = 0; i < kPointwiseSaved; ++i) {
+      if (i == slot) saved[i] = previous;
+    }
+  }
+};
+
+__device__ __forceinline__ void WritePointwise(const PointwiseInstruction &insn, PointwiseIndex at,
+                                               PointwiseValues value) {
+  if (!insn.output) return;
+  switch (insn.output_index) {
+    case Index::Dense:
+      *reinterpret_cast<PointwiseValues *>(insn.output + at.dense) = value;
+      break;
+    case Index::Column:
+      if (at.row == 0) *reinterpret_cast<PointwiseValues *>(insn.output + at.column) = value;
+      break;
+    case Index::Row:
+      if (at.column == 0) insn.output[at.row] = value.v[0];
+      break;
+    case Index::Scalar:
+      if (at.dense == 0) insn.output[0] = value.v[0];
+      break;
+  }
+}
+
+__device__ __forceinline__ PointwiseValues Evaluate(const PointwiseInstruction &insn,
+                                                    const PointwiseTemporaries &values, PointwiseIndex at) {
+  auto a = values.Read(insn.inputs[0], at);
+  if (insn.op == Arithmetic::Tanh) {
+#pragma unroll
+    for (auto &lane : a.v) lane = tanhf(lane);
+    return a;
+  }
+  auto b = values.Read(insn.inputs[1], at);
+  if (insn.op == Arithmetic::Fma) {
+    auto c = values.Read(insn.inputs[2], at);
+#pragma unroll
+    for (uint32_t i = 0; i < kPointwiseLanes; ++i) {
+      a.v[i] = __fmaf_rn(insn.negate_product ? -a.v[i] : a.v[i], b.v[i], c.v[i]);
+    }
+    return a;
+  }
+#pragma unroll
+  for (uint32_t i = 0; i < kPointwiseLanes; ++i) {
+    switch (insn.op) {
+      case Arithmetic::Add:
+        a.v[i] = __fadd_rn(a.v[i], b.v[i]);
+        break;
+      case Arithmetic::Sub:
+        a.v[i] = __fsub_rn(a.v[i], b.v[i]);
+        break;
+      case Arithmetic::Mul:
+        a.v[i] = __fmul_rn(a.v[i], b.v[i]);
+        break;
+      case Arithmetic::Div:
+        a.v[i] = __fdiv_rn(a.v[i], b.v[i]);
+        break;
+      default:
+        __builtin_unreachable();
+    }
+  }
+  return a;
+}
+
 }  // namespace
+
+__global__ void dvm_vm_gpu_packed_code(__grid_constant__ const PointwiseProgram program) {
+  uint32_t dense = (blockIdx.x * kPointwiseThreads + threadIdx.x) * kPointwiseLanes;
+  if (dense >= program.elements) return;
+  uint32_t row = dense / program.width;
+  PointwiseIndex at{dense, row, dense - row * program.width};
+  PointwiseTemporaries values{};
+  for (int pc = 0; pc < program.count; ++pc) {
+    const auto &insn = program.ops[pc];
+    values.previous = Evaluate(insn, values, at);
+    values.Save(insn.save_slot);
+    WritePointwise(insn, at, values.previous);
+  }
+}
 
 __global__ void dvm_vm_gpu(__grid_constant__ const VmParam param) {
   extern __shared__ uint8_t smem[];
@@ -1636,10 +1799,14 @@ struct GpuSystem {
 
 static GpuSystem g_gpu;
 
+int LaunchPointwise(const PointwiseProgram &program, uint32_t block_dim, void *stream) {
+  dvm_vm_gpu_packed_code<<<block_dim, kPointwiseThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(program);
+  return static_cast<int>(cudaPeekAtLastError());
+}
+
 int LaunchVM(const VmParam &param, uint32_t block_dim, uint32_t threads, uint32_t shared_bytes, void *stream) {
-  cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-  dvm_vm_gpu<<<block_dim, threads, shared_bytes, cuda_stream>>>(param);
-  return 0;
+  dvm_vm_gpu<<<block_dim, threads, shared_bytes, reinterpret_cast<cudaStream_t>(stream)>>>(param);
+  return static_cast<int>(cudaPeekAtLastError());
 }
 
 uint64_t SelectBlockThread(uint64_t op_num, uint64_t tile_num, uint64_t tile_size, uint32_t shared_bytes) {

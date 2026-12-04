@@ -11,8 +11,7 @@ requests to keep design discussions, review decisions, and validation results av
 - **Report a problem:** Search [existing issues](https://github.com/mindspore-ai/dvm/issues), then use the
   [bug-report template](https://github.com/mindspore-ai/dvm/issues/new/choose). Include the DVM commit, environment,
   minimal reproduction, expected and actual behavior, and relevant logs.
-- **Improve documentation or tests:** Submit a focused PR. Keep this guide and its Chinese translation consistent,
-  and update examples when the interfaces they use change.
+- **Improve documentation or tests:** Submit a focused PR. Update examples when the interfaces they use change.
 - **Propose a feature or integration:** Open a Feature Issue or RFC before substantial implementation. Describe the
   use case, proposed interfaces, supported devices and data types, compatibility impact, and acceptance criteria.
   Ask the relevant [maintainers](CODEOWNERS) to review the design.
@@ -40,8 +39,19 @@ Run the following commands from the repository root in an activated Python envir
 sourcing the DVM environment script so that it can locate pybind11:
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.txt 'setuptools>=64' wheel 'pybind11>=2.10'
 ```
+
+To build just the libraries or a single Python package, pass one of the following options to `build.sh`. [Build script](build.sh)
+
+| Option | Main output files | Output directory |
+| --- | --- | --- |
+| `-l` | DVM static library `libdvm.a`, shared library `libdvm.so`, and Python extension `_dvm_py.so`. Ascend builds also produce device kernel binaries for c220 and c310. | `output/` |
+| `-r` | Python wheel for `dvm_py` | `dist/` |
+| `-t` | Python wheel for `torch_dvm` (CUDA only) | `dist/` |
+
+Both backend development examples below use `-l`. During the build, `make` copies `_dvm_py.so` into `python/dvm/`
+so examples and tests can import `dvm` directly from this checkout. [Makefile](Makefile)
 
 ### Ascend NPU
 
@@ -52,17 +62,18 @@ below with your installation path:
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
 source env.sh
-bash build.sh -b npu -j8
+bash build.sh -b npu -l -j8
 python -c "import dvm; print(dvm.__file__)"
 DEVICE_ID=0 python examples/01_add.py
 ```
 
-[build.sh](build.sh) builds the `dvm_py` wheel into `dist/`, bundling `libdvm.so`, `_dvm_py.so` and the public
-headers. The default Ascend build also stages the native libraries and device kernels in `output/`.
-Pass `-l` for just these artifacts or `-r` for just the wheel. The [Makefile](Makefile) targets remain available and still copy the Python extension into `python/dvm/`.
-[env.sh](env.sh) adds this checkout to `PYTHONPATH`; the printed import path should point to `python/dvm/__init__.py`
-in this checkout. Rebuild after native-code changes. Select an available device with `DEVICE_ID` when running examples
-or tests. To use Clang for host compilation, run `CXX=clang++ make -j8`.
+To also build the `dvm_py` wheel, omit `-l` from the Ascend command above. To build only the wheel, use `-r`,
+which compiles the extension in a separate directory. The wheel is written to `dist/` and includes `libdvm.so`,
+`_dvm_py.so`, and the public header `dvm.h`. [Wheel build](packages/dvm_py/setup.py)
+
+[env.sh](env.sh) adds this checkout to `PYTHONPATH`. The printed import path should point to `python/dvm/__init__.py`
+in this checkout. Rebuild after changing DVM's C++ sources or device kernel code. Select an available device with
+`DEVICE_ID` when running examples or tests. To compile host code with Clang, run `CXX=clang++ make -j8`.
 
 See the [development notes](docs/development.md) for simulator debugging, the [user guide](docs/tutorial.md) for the
 Python API, the [C++ example](examples/cc/README.md) for linking `libdvm.a`, and the
@@ -70,17 +81,24 @@ Python API, the [C++ example](examples/cc/README.md) for linking `libdvm.a`, and
 
 ### CUDA backend development
 
-The repository also provides [env_gpu.sh](env_gpu.sh) and the `DVM_ARCH=gpu` build path. For changes to that backend,
-prepare a compatible NVIDIA GPU, driver, CUDA toolkit, host compiler, and Python environment. Set `CUDA_HOME` if the
-toolkit is not found automatically. Replace `sm_70` below with the architecture supported by your GPU and toolkit:
+Building DVM's CUDA backend requires the CUDA Toolkit and a compatible host C++ compiler. The tests below require an NVIDIA GPU
+and a compatible driver. Set `CUDA_HOME` before sourcing `env_gpu.sh` to select a specific toolkit.
+The script sets `DVM_ARCH=gpu`. For a non-system
+installation, add the directory containing `libcudart.so` to `LD_LIBRARY_PATH` so Python can load the extension.
+The example covers the `lib64` and `lib` layouts and uses `sm_70` for a V100 with CUDA 12.6.
+Choose an architecture supported by both your GPU and toolkit. [CUDA environment script](env_gpu.sh)
 
 ```bash
 source env_gpu.sh
-make clean
-make -j8 DVM_ARCH=gpu CUDA_ARCH=sm_70
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$CUDA_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+CUDA_ARCH=sm_70 bash build.sh -l -j8
 python -c "import dvm; print(dvm.__file__)"
 DEVICE_ID=0 python -m pytest -v tests/ut/test_elemwise.py -m gpu
 ```
+
+To build the default multi-architecture `cu132` wheel for `torch_dvm`, use CUDA Toolkit 13.2
+(`nvcc` 13.2) and a Python environment with CUDA-enabled PyTorch where `torch.version.cuda == "13.2"`.
+Run `bash build.sh -t` in that environment. For other CUDA targets, see the [wheel installation guide](torch/README.md#installation).
 
 The two backends share build output names. Clean and rebuild when switching backends; when returning to Ascend,
 use a fresh shell or unset `DVM_ARCH` before sourcing `env.sh`. Select GPU-marked tests for CUDA validation and report
@@ -94,8 +112,9 @@ the tested configuration and unsupported cases explicitly.
   compiler passes, and runtime behavior.
 - Keep the [C++ interfaces](include/dvm.h), [Python bindings](src/pybind_api.cc),
   [Python type declarations](python/dvm/_dvm_py.pyi), documentation, and examples consistent when changing public APIs.
-- Document device restrictions, numerical tolerances, compatibility changes, and new dependencies. Keep the English
-  and Chinese contribution guides in sync; retain the established language of other documents.
+- Document device restrictions, numerical tolerances, compatibility changes, and new dependencies.
+- When a document has English and Chinese versions, update both in the same change. Edit single-language documents
+  in their existing language.
 - Check Markdown formatting, relative links, anchors, and example commands. Run `git diff --check` before submission.
 
 ## Validate your change

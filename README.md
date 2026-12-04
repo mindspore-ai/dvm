@@ -38,8 +38,8 @@ used by downstream AI frameworks including [MindSpore](https://gitcode.com/minds
 [TorchNPU](https://gitcode.com/Ascend/pytorch) for automatic operator fusion in graph and eager modes.
 For most model workloads, this fusion can deliver significant end-to-end performance gains.
 
-DVM supports Huawei Ascend NPU hardware, covering the c220 and c310 chip architectures, as well as NVIDIA GPUs.
-The GPU backend supports V100 and newer NVIDIA GPUs.
+DVM supports Huawei Ascend NPU hardware, covering the c220 and c310 chip architectures.
+It also supports NVIDIA GPUs with compute capability 7.0 or higher, such as the V100.
 
 ---
 
@@ -150,7 +150,14 @@ and [matrix multiplication with post-fusion](examples/04_matmul_post_fusion.py).
 
 For C++ applications, include the DVM headers and link `libdvm.a` as shown in the [C++ example](examples/cc/README.md).
 
-For graph-mode and eager-mode fusion in TorchNPU, follow the [integration guide](docs/pytorch.md).
+### Use DVM fusion in PyTorch
+
+DVM integrates with PyTorch through the standalone `torch_dvm` wheel or through TorchNPU.
+
+- The standalone wheel currently supports only NVIDIA GPUs and automatically fuses supported CUDA operators in eager mode.
+  Install a wheel that matches your PyTorch and CUDA versions, add `import torch_dvm` at the start of your training or
+  inference script, and set `TORCH_DVM_FUSION=True` when launching it. [Installation and usage examples](torch/README.md)
+- On Ascend NPUs, TorchNPU supports DVM fusion in both graph and eager modes. [TorchNPU integration guide](docs/pytorch.md)
 
 ---
 

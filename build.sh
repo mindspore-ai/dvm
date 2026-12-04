@@ -14,142 +14,156 @@
 # limitations under the License.
 # ============================================================================
 
-BASEPATH=$(cd "$(dirname "$0")" && pwd)
-cd "${BASEPATH}" || exit 1
-OUTPUT_DIR="${BASEPATH}/output"
-DIST_DIR="${BASEPATH}/dist"
+set -e
+cd "$(dirname "$0")"
+DIST_DIR="$PWD/dist"
+OUTPUT_DIR="$PWD/output"
 PYTHON=${PYTHON:-python3}
 
 usage()
 {
-  echo "Usage:"
-  echo "bash build.sh [-d] [-a] [-j[n]] [-b npu|gpu] [-l] [-r]"
-  echo ""
-  echo "Options:"
-  echo "    -d Debug mode"
-  echo "    -a Enable ASAN"
-  echo "    -j[n] Set the threads when building (Default: -j8)"
-  echo "    -b    Target backend: npu (default) or gpu"
-  echo "    -l    Build only the C++ libraries into output/, no wheels"
-  echo "    -r    Build only the dvm_py wheel"
-  echo ""
-  echo "The default build produces a wheel in dist/ and, on NPU, native libraries in output/."
+  cat <<'EOF'
+Usage: bash build.sh [-d] [-a] [-j N] [-b npu|gpu] [-c VERSION] [-l | -r | -t]
+  -d          Enable debug mode
+  -a          Enable ASAN
+  -j N        Set parallel build jobs (default 8)
+  -b BACKEND  Select npu (default) or gpu
+  -c VERSION  Select a GPU CUDA version, e.g. cu126 (torch_dvm defaults to cu132)
+  -l          Build native artifacts only
+  -r          Build the dvm_py wheel only
+  -t          Build the torch_dvm wheel only (GPU)
+
+Wheels go to dist/. Native artifacts go to output/. By default, GPU builds both
+wheels and NPU builds the dvm_py wheel, native libraries and device kernels.
+EOF
 }
 
-THREAD_NUM=${DVM_BUILD_JOBS:-8}
-ARCH="${DVM_ARCH:-npu}"
-BUILD_WHEELS=1
-BUILD_LIBS_ONLY=0
-WHEEL_ONLY=0
-STAGE_NATIVE=0
-while getopts 'hdaj:b:lr' opt
-do
-  case "${opt}" in
-    h)
-      usage
-      exit 0
-      ;;
-    d)
-      export dbg=1
-      ;;
-    a)
-      export asan=1
-      ;;
+die() { echo "[ERROR] $*" >&2; exit 1; }
+
+THREAD_NUM=""
+ARCH=""
+mode=all
+cuda_options=()
+while getopts ':hdaj:b:c:lrt' opt; do
+  case "$opt" in
+    h) usage; exit 0 ;;
+    d) export dbg=1 ;;
+    a) export asan=1 ;;
     j)
-      THREAD_NUM=${OPTARG}
+      [[ $OPTARG =~ ^0*([1-9][0-9]*)$ ]] || die "-j requires a positive job count"
+      jobs=${BASH_REMATCH[1]}
+      [[ -z $THREAD_NUM || $THREAD_NUM == "$jobs" ]] || die "conflicting -j values $THREAD_NUM and $jobs"
+      THREAD_NUM=$jobs
       ;;
     b)
-      ARCH=${OPTARG}
+      [[ $OPTARG == npu || $OPTARG == gpu ]] || die "backend must be npu or gpu, got '$OPTARG'"
+      [[ -z $ARCH || $ARCH == "$OPTARG" ]] || die "conflicting -b values $ARCH and $OPTARG"
+      ARCH=$OPTARG
       ;;
-    l)
-      BUILD_LIBS_ONLY=1
+    c)
+      [[ -n $OPTARG ]] || die "-c requires a CUDA version, e.g. cu132"
+      cuda_options+=("-c$OPTARG")
       ;;
-    r)
-      WHEEL_ONLY=1
+    l|r|t)
+      [[ $mode == all || $mode == "$opt" ]] || die "-$mode and -$opt cannot be used together"
+      mode=$opt
       ;;
-    *)
-      echo "Unknown option ${opt}!"
-      usage
-      exit 1
+    :) die "-$OPTARG requires an argument" ;;
+    *) die "Unknown option -$OPTARG" ;;
   esac
 done
+shift "$((OPTIND - 1))"
+[[ $# == 0 ]] || die "Unexpected argument '$1'"
 
-if [[ "${ARCH}" != "npu" && "${ARCH}" != "gpu" ]]; then
-  echo "[ERROR] backend must be npu or gpu, got '${ARCH}'"
-  usage
-  exit 1
+if [[ $mode == t || ${#cuda_options[@]} -gt 0 ]]; then
+  [[ $ARCH != npu ]] || die "selecting -t or -c requires the GPU backend (-b gpu)"
+  ARCH=gpu
 fi
+ARCH=${ARCH:-${DVM_ARCH:-npu}}
+[[ $ARCH == npu || $ARCH == gpu ]] || die "backend must be npu or gpu, got '$ARCH'"
+export DVM_ARCH="$ARCH" DVM_BUILD_JOBS="${THREAD_NUM:-${DVM_BUILD_JOBS:-8}}"
 
-if [[ ${WHEEL_ONLY} -eq 0 ]]; then
-  if [[ ${BUILD_LIBS_ONLY} -eq 1 ]]; then
-    BUILD_WHEELS=0
-  elif [[ "${ARCH}" == "npu" ]]; then
-    STAGE_NATIVE=1
+if [[ $ARCH == gpu ]]; then
+  if [[ $mode == all || $mode == t || ${#cuda_options[@]} -gt 0 || -n ${DVM_WHEEL_CUDA:-} ]]; then
+    profile_option=--native-profile
+    [[ $mode == all || $mode == t ]] && profile_option=--wheel-profile
+    profile=$("$PYTHON" scripts/check_cuda.py "$profile_option" "${cuda_options[@]}")
+    read -r DVM_WHEEL_CUDA _ CUDA_ARCH <<< "$profile"
+    export DVM_WHEEL_CUDA CUDA_ARCH
+    if [[ -z ${CUDA_HOME:-} && -z ${NVCC:-} && -x "/usr/local/cuda-$DVM_WHEEL_CUDA/bin/nvcc" ]]; then
+      export CUDA_HOME="/usr/local/cuda-$DVM_WHEEL_CUDA"
+    fi
   fi
-fi
-
-export DVM_ARCH="${ARCH}" DVM_BUILD_JOBS="${THREAD_NUM}"
-
-# env.sh parses "$@" for its own flags; clear the positional parameters so our
-# options are not reported as unknown arguments.
-set --
-if [[ "${ARCH}" == "gpu" ]]; then
-  source "${BASEPATH}/env_gpu.sh" || exit 1
+  source ./env_gpu.sh || exit 1
 else
-  source "${BASEPATH}/env.sh" || exit 1
+  source ./env.sh || exit 1
 fi
 
-stage_libraries()
-{
+# Runtime and native builds share Make and setuptools work files in the checkout.
+if [[ $mode != t ]]; then
+  exec 9<.
+  flock 9
+fi
+
+# Stage beside the final files so each move is atomic.
+stages=()
+trap 'rm -rf -- "${stages[@]}"' EXIT
+if [[ $mode != l ]]; then
+  mkdir -p "$DIST_DIR"
+  wheel_stage=$(mktemp -d "$DIST_DIR/.build.XXXXXXXX")
+  stages+=("$wheel_stage")
+fi
+
+stage_libraries() {
+  local stage
   local files=(libdvm.a libdvm.so.1 _dvm_py.so)
-  if [[ "${ARCH}" == "npu" ]]; then
-    files+=(g_vkernel_c220_bin g_vkernel_c310_bin)
-  fi
-
-  mkdir -p "${OUTPUT_DIR}" &&
-    cp "${files[@]}" "${OUTPUT_DIR}/" &&
-    ln -sf libdvm.so.1 "${OUTPUT_DIR}/libdvm.so" &&
-    (cd "${OUTPUT_DIR}" && sha256sum -b libdvm.a > libdvm.a.sha256) || return 1
-  if [[ "${ARCH}" == "gpu" ]]; then
-    rm -f "${OUTPUT_DIR}/g_vkernel_c220_bin" "${OUTPUT_DIR}/g_vkernel_c310_bin" || return 1
-  fi
+  [[ $ARCH == npu ]] && files+=(g_vkernel_c220_bin g_vkernel_c310_bin)
+  mkdir -p "$OUTPUT_DIR"
+  stage=$(mktemp -d "$OUTPUT_DIR/.build.XXXXXXXX")
+  stages+=("$stage")
+  cp "${files[@]}" "$stage/"
+  ln -s libdvm.so.1 "$stage/libdvm.so"
+  (cd "$stage" && sha256sum -b libdvm.a > libdvm.a.sha256)
   printf '[lib information]\ngit branch: %s\ncommit  id: %s\nbackend: %s\n' \
-    "$(git rev-parse --abbrev-ref HEAD)" "$(git rev-parse HEAD)" "${ARCH}" > "${OUTPUT_DIR}/lib_info.txt"
+    "$(git rev-parse --abbrev-ref HEAD)" "$(git rev-parse HEAD)" "$ARCH" > "$stage/lib_info.txt"
 }
 
-build_libraries()
-{
-  make clean && make -j"${THREAD_NUM}" && stage_libraries
-}
-
-build_wheels()
-{
-  local version
-  version=$(cat "${BASEPATH}/version.txt")
-  echo "---------------- wheel build start (backend=${ARCH}, version=${version}) ----------------"
-  mkdir -p "${DIST_DIR}"
-
-  # setup.py drives `make` itself, so the tree must be clean of stale objects
-  # built for the other backend.
-  make clean
-
-  local pip_common=(--no-build-isolation --no-deps --quiet)
-
-  echo "[wheel] dvm_py"
-  DVM_BUILD_INPLACE="${STAGE_NATIVE}" "${PYTHON}" -m pip wheel "${BASEPATH}/packages/dvm_py" \
-    "${pip_common[@]}" --wheel-dir "${DIST_DIR}" || {
-    echo "[ERROR] dvm_py wheel build failed"; exit 1; }
-
-  if [[ ${STAGE_NATIVE} -eq 1 ]]; then
-    stage_libraries || return 1
+build_wheel() {
+  if [[ $1 == torch_dvm ]]; then
+    echo "[wheel] torch_dvm CUDA $DVM_WHEEL_CUDA ($CUDA_ARCH)"
+  else
+    echo "[wheel] $1"
   fi
-
-  echo "---------------- wheel build end ----------------"
-  ls -lh "${DIST_DIR}"/dvm_py-*.whl
+  "$PYTHON" -m pip wheel "./packages/$1" --no-build-isolation --no-deps --quiet --wheel-dir "$wheel_stage"
 }
 
-if [[ ${BUILD_WHEELS} -eq 0 ]]; then
-  build_libraries
-else
-  build_wheels
+case "$mode" in
+  l)
+    make clean
+    make -j"$DVM_BUILD_JOBS"
+    stage_libraries
+    ;;
+  r) DVM_BUILD_INPLACE=0 build_wheel dvm_py ;;
+  t) build_wheel torch_dvm ;;
+  all)
+    if [[ $ARCH == gpu ]]; then
+      build_wheel torch_dvm
+      DVM_BUILD_INPLACE=0 build_wheel dvm_py
+    else
+      make clean
+      DVM_BUILD_INPLACE=1 build_wheel dvm_py
+      stage_libraries
+    fi
+    ;;
+esac
+
+for stage in "${stages[@]}"; do
+  dest=${stage%/*}
+  for artifact in "$stage"/*; do
+    mv -f -- "$artifact" "$dest/"
+    printf '%s\n' "$dest/${artifact##*/}"
+  done
+done
+if [[ $mode == l && $ARCH == gpu ]]; then
+  rm -f -- "$OUTPUT_DIR"/g_vkernel_{c220,c310}_bin
 fi

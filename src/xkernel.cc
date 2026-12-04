@@ -1667,7 +1667,8 @@ class EagerVector : public VectorKernel {
     return cube_code;
   }
 
-  uint64_t CodeGenV() {
+  uint64_t CodeGenV(bool io_bound = true) {
+    if (io_bound && TryEmitPointwise()) return 0;
     BuildDomain();
     uint64_t core_total = g_system.CoreNum();
     PrepareTiling();
@@ -2461,7 +2462,7 @@ void _SplitKernel::CodeGenR(const RelocEntry *relocs, size_t reloc_size, WsAlloc
         ctx_->Free(output->addr_.gm, GetStoreSize(output));
       }
     } else {
-      if (uint64_t ws_size = kernel->EagerVector::CodeGenV(); ws_size > 0) {
+      if (uint64_t ws_size = kernel->CodeGenV(!late_bind_io_ && ctx_->slot_ws_.empty()); ws_size > 0) {
         void *ws_mem;
         if (auto mem = ctx_->Alloc(ws_size)) {
           ws_mem = mem->addr;
@@ -2561,7 +2562,9 @@ std::string &_SplitKernel::DisAssemble() {
 int _SplitKernel::Launch(void *stream) {
   if (likely(!g_system.enable_profile_)) {
     for (int i = 0; i < kernel_used_; ++i) {
-      kernels_[i]->code_.Launch(extern_code_, stream);
+      if (int ret = kernels_[i]->code_.Launch(extern_code_, stream); unlikely(ret != 0)) {
+        return ret;
+      }
     }
     return 0;
   }
@@ -2614,7 +2617,9 @@ int _SplitKernel::Launch(void *stream) {
     info.op_fullname = info.op_name;
     msprof_helper.InitReportNode();
     msprof_helper.Update(target);
-    vector_kernel->code_.Launch(extern_code_, stream);
+    if (int ret = vector_kernel->code_.Launch(extern_code_, stream); unlikely(ret != 0)) {
+      return ret;
+    }
     msprof_helper.ReportTask();
   }
   return 0;

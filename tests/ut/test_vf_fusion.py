@@ -837,3 +837,28 @@ def test_hpdiv_mixed(mode):
     assert t.check(right, (a.astype(np.float64) / 7.0).astype(np.float32), eps=0)
     assert t.check(left, (7.0 / b.astype(np.float64)).astype(np.float32), eps=0)
     assert np.any(t.output(precise) != t.output(ordinary))
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.skipif(dvm.Device.arch() != 'AscendC310', reason='VF Fusion only supports C310')
+def test_fma_mixed():
+    rng = np.random.default_rng(2)
+    a, b, c = [rng.normal(size=65537).astype(np.float32) for _ in range(3)]
+    for mode, ker_type in ((1, 'vector'), (2, 'vector:dyn')):
+        dvm.Kernel.set_vf_fusion(mode)
+        t = Tester(ker_type)
+        t.set_passes('VfFusion')
+        x, y, z = [t.load(array) for array in (a, b, c)]
+        value, expected = x, a
+        for op, sign, rhs, addend, rhs_ref, addend_ref in [
+            (Tester.fma, 1, y, z, b, c),
+            (Tester.fms, -1, 0.631, z, 0.631, c),
+            (Tester.fma, 1, y, -0.781, b, -0.781),
+            (Tester.fms, -1, y, z, b, c),
+        ]:
+            value = op(t, value, rhs, addend)
+            expected = (sign * expected.astype(np.float64) * np.asarray(rhs_ref, np.float32).astype(np.float64)
+                        + np.asarray(addend_ref, np.float32).astype(np.float64)).astype(np.float32)
+        t.store_expect(value, expected, eps=0)
+        assert t.run_check()
+        assert 'Custom' in t.dump() and 'Fma' not in t.dump()

@@ -1165,11 +1165,13 @@ void NDGatherLoad::Normalize(std::vector<NDObject *> &run_ops) {
   ASSERT(src_shape_ref_->size >= 1);
   ASSERT(index_ && index_->shape_ref_);
   axis_ = axis_ >= 0 ? axis_ : static_cast<int>(src_shape_ref_->size) + axis_;
+  EXCEPTION_IF(axis_ < 0 || static_cast<size_t>(axis_) >= src_shape_ref_->size, "gather axis out of range");
   auto *index_shape_ref = index_->shape_ref_;
   gather_size_ = 1;
   inner_size_ = 1;
   gather_dim_size_ = static_cast<uint64_t>(src_shape_ref_->data[axis_]);
   if (gather_mode_ == vGatherLoad::kElementGather) {
+    EXCEPTION_IF(static_cast<size_t>(axis_) >= index_shape_ref->size, "gather axis out of range for index");
     shape_.Resize(index_shape_ref->size);
     for (size_t i = 0; i < index_shape_ref->size; ++i) {
       shape_[i] = index_shape_ref->data[i];
@@ -1193,6 +1195,14 @@ void NDGatherLoad::Normalize(std::vector<NDObject *> &run_ops) {
       inner_size_ *= static_cast<uint64_t>(src_shape_ref_->data[i]);
     }
   }
+  // vGatherLoad packs inner_size/gather_size/gather_dim_size into 16-bit fields (isa.h). Values
+  // above 0xffff would silently truncate and corrupt the neighboring fields, causing device-side
+  // division-by-zero, out-of-bounds read or silently zeroed output. Reject them explicitly.
+  constexpr uint64_t kGatherFieldMax = 0xfffful;
+  EXCEPTION_IF(gather_size_ == 0, "gather_size is zero");
+  EXCEPTION_IF(gather_size_ > kGatherFieldMax || gather_dim_size_ > kGatherFieldMax ||
+                 inner_size_ > kGatherFieldMax,
+               "gather inner_size/gather_size/gather_dim_size exceed 16-bit instruction field limit(65535)");
   NDLoad::Normalize(run_ops);
 }
 
@@ -1818,26 +1828,44 @@ void ReshapeOp::Normalize(std::vector<NDObject *> &run_ops) {
   shape_.Resize(dims);
   int64_t sz = 1;
   size_t update_axis = dims;
+  size_t infer_cnt = 0;
   for (size_t i = 0; i < dims; ++i) {
     auto sh = dst_shape_ref_->data[i];
     shape_[i] = sh;
     auto nd_i = dims - i - 1;
     if (sh == -1) {
       update_axis = nd_i;
+      ++infer_cnt;
     } else {
+      // A negative extent other than -1 cannot be represented: it would be folded into sz and turn
+      // the inferred dimension negative instead of reporting an invalid shape.
+      EXCEPTION_IF(sh < 0, "reshape dst shape contains an invalid negative dimension (only -1 is allowed)");
       sz *= sh;
       ndd_.dims[nd_i] = sh;
     }
   }
+  EXCEPTION_IF(infer_cnt > 1, "reshape dst shape contains more than one -1, the inferred dimension is ambiguous");
+  // The destination shape has to preserve the element count. Without this check a mismatched shape
+  // (e.g. reshaping a 128-element tensor to [0, 4]) silently produces a degenerate tiling and the
+  // host crashes later with SIGSEGV. A zero-rank input means the shape is not known at normalize
+  // time (dynamic shape), so the check is skipped in that case.
+  auto &in_nd = lhs_->nd_;
+  int64_t input_sz = 1;
+  for (size_t i = 0; i < in_nd.size(); ++i) {
+    input_sz *= in_nd[i];
+  }
   if (update_axis != dims) {
-    int64_t input_sz = 1;
-    auto &nd = lhs_->nd_;
-    for (size_t i = 0; i < nd.size(); ++i) {
-      input_sz *= nd[i];
+    // 0 combined with -1 is ambiguous (PyTorch rejects it as well); here sz == 0 would raise SIGFPE
+    // on the integer division below instead of reporting an error.
+    EXCEPTION_IF(sz == 0, "reshape dst shape combines 0 and -1, the inferred dimension is ambiguous");
+    if (in_nd.size() > 0) {
+      EXCEPTION_IF(input_sz % sz != 0, "reshape dst shape is incompatible with the input element count");
     }
     auto v = input_sz / sz;
     ndd_.dims[update_axis] = v;
     shape_[dims - 1 - update_axis] = v;
+  } else if (in_nd.size() > 0) {
+    EXCEPTION_IF(sz != input_sz, "reshape dst shape is incompatible with the input element count");
   }
 }
 

@@ -87,6 +87,62 @@ def test_axpy_fusion_dynamic():
 
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.skipif(dvm.Device.arch() != 'AscendC310', reason='FMA requires C310')
+@pytest.mark.parametrize('op, sign', [(Tester.fma, 1), (Tester.fms, -1)])
+@pytest.mark.parametrize('kind', ['tensors', 'scalar_factor', 'scalar_addend'])
+@pytest.mark.parametrize('ker_type', ['vector', 'vector:dyn'])
+@pytest.mark.parametrize('size', [131, 65537])
+def test_fma(op, sign, kind, ker_type, size):
+    t = Tester(ker_type)
+    rng = np.random.default_rng(0)
+    a, b, c = [rng.normal(size=size).astype(np.float32) for _ in range(3)]
+    # Cancellation distinguishes a fused operation from separately rounded mul/add.
+    a[0] = b[0] = np.float32(1 + 2**-23)
+    c[0] = np.float32(-sign * (1 + 2**-22))
+    if kind == 'scalar_factor':
+        b = b[0]
+    elif kind == 'scalar_addend':
+        c = c[0]
+    rhs = float(b) if np.isscalar(b) else t.load(b)
+    addend = float(c) if np.isscalar(c) else t.load(c)
+    expected = (sign * a.astype(np.float64) * np.asarray(b, np.float64) + np.asarray(c, np.float64)).astype(np.float32)
+    assert expected[0] != (sign * a * b + c)[0]
+    t.store_expect(op(t, t.load(a), rhs, addend), expected, eps=0)
+    assert t.run_check()
+    assert ('Axpy.fp32' if kind == 'scalar_factor' else 'Fma.fp32') in t.das()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.skipif(dvm.Device.arch() != 'AscendC310', reason='FMA requires C310')
+@pytest.mark.parametrize('op, sign', [(Tester.fma, 1), (Tester.fms, -1)])
+@pytest.mark.parametrize('scalar_factor', [False, True])
+def test_fma_broadcast_dynamic(op, sign, scalar_factor):
+    t = Tester('vector:dyn')
+    x, y = t.load([], 'float32'), t.load([], 'float32')
+    scalar = np.float32(-0.731234)
+    value = op(t, x, float(scalar), y) if scalar_factor else op(t, x, y, float(scalar))
+    out = t.store(value)
+    rng = np.random.default_rng(1)
+    shapes = [((131,), (131,)), ((3, 1), (1, 257)),
+              ((2, 3, 1, 17), (1, 3, 9, 17)), ((1,), (7, 131)), ((131,), (131,))]
+    for left, right in shapes:
+        a = rng.normal(size=left).astype(np.float32)
+        b = rng.normal(size=right).astype(np.float32)
+        t.input(x, a)
+        t.input(y, b)
+        expected = (sign * a.astype(np.float64) * scalar + b.astype(np.float64) if scalar_factor
+                    else sign * a.astype(np.float64) * b.astype(np.float64) + scalar).astype(np.float32)
+        t.run()
+        assert t.check(out, expected, eps=0)
+    clone = Tester('vector:dyn')
+    cloned_x, cloned_y, cloned_out = clone.clone(t, [x, y, out])
+    clone.input(cloned_x, a)
+    clone.input(cloned_y, b)
+    clone.run()
+    assert clone.check(cloned_out, expected, eps=0)
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 @pytest.mark.parametrize('type', [np.bool_, np.float16, np.float32])
 @pytest.mark.parametrize("shape", [(1024, 32), (1312, 131), (16, 11), (128, 7), (128, 777)])
 @pytest.mark.parametrize('op, func', [(Tester.logical_or, np.logical_or), (Tester.logical_and, np.logical_and)])

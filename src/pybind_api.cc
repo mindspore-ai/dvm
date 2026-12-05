@@ -100,6 +100,7 @@ std::string GetBufferFormat(const DataType type) {
 std::vector<int64_t> GetVector(py::object shape) {
   py::list shape_list = py::cast<py::list>(shape);
   size_t size = shape_list.size();
+  EXCEPTION_IF(size > static_cast<size_t>(DimArray::kMaxDimSize), "shape rank exceeds max limit(10)");
   std::vector<int64_t> shape_vec(size);
   for (size_t i = 0; i < size; ++i) {
     shape_vec[i] = py::cast<int64_t>(shape_list[i]);
@@ -428,12 +429,16 @@ RtKernelPy::~RtKernelPy() {
 }
 
 IntArrayRef *RtKernelPy::GetShapeRef(py::object shape) {
+  IntArrayRef *ref;
   if (py::isinstance<IntArrayRefPy>(shape)) {
     auto shape_ptr = shape.cast<std::shared_ptr<IntArrayRefPy>>();
-    return shape_ptr->Get();
+    ref = shape_ptr->Get();
+  } else {
+    std::vector<int64_t> &shape_vec = shape_vec_.emplace_back(GetVector(shape));
+    ref = shape_.emplace_back(new IntArrayRef(shape_vec));
   }
-  std::vector<int64_t> &shape_vec = shape_vec_.emplace_back(GetVector(shape));
-  return shape_.emplace_back(new IntArrayRef(shape_vec));
+  EXCEPTION_IF(ref->size > static_cast<size_t>(DimArray::kMaxDimSize), "shape rank exceeds max limit(10)");
+  return ref;
 }
 
 py::object RtKernelPy::OneHot(py::object indices, int depth, int axis, py::object on_value, py::object off_value,
@@ -822,6 +827,8 @@ void RtKernelPy::Input(py::object obj, py::object val, size_t offset) {
     runner_->AllocLoad(buf, info);
     info.offset = offset * ITEM_SIZE[op->type_id_];
     if (kernel_.GetImpl()->IsDynamic()) {
+      EXCEPTION_IF(static_cast<size_t>(buf.ndim) > static_cast<size_t>(DimArray::kMaxDimSize),
+                   "shape rank exceeds max limit(10)");
       info.shape.resize(buf.ndim);
       for (size_t i = 0; i < static_cast<size_t>(buf.ndim); ++i) {
         info.shape[i] = buf.shape[i];

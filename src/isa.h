@@ -210,6 +210,9 @@ enum vSimdInsnID {
   V_COPY_CUBE_TILE,  // [c310]
   V_AXPY,  // [c310]
   V_FMA,  // [c310] FP32 fused multiply-add
+  V_HPDIV,  // [c310]
+  V_HPDIVS,  // [c310]
+  V_SHPDIV,  // [c310]
   V_NONE,
 };
 

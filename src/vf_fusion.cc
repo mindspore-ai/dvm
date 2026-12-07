@@ -47,7 +47,7 @@ namespace dvm::pass {
 
 constexpr int kSameShapeMode = 2;
 
-constexpr char kVfCodegenVersion[] = "c310-vf-v26";
+constexpr char kVfCodegenVersion[] = "c310-vf-v27";
 
 using NodeSet = std::unordered_set<NDObject *>;
 
@@ -126,6 +126,7 @@ bool IsCapabilityNode(NDObject *op, bool is_dynamic) {
       case kBinaryS:
         return IsSupportedBinaryScalar(static_cast<BinaryScalarOp *>(op));
       case kCast:
+      case kBitcast:
         return true;
       case kCompare:
         return true;
@@ -145,6 +146,7 @@ bool IsCapabilityNode(NDObject *op, bool is_dynamic) {
       case kBinaryS:
         return IsSupportedBinaryScalar(static_cast<BinaryScalarOp *>(op));
       case kCast:
+      case kBitcast:
         return true;
       case kCompareS:
         return IsSupportedCompareScalar(static_cast<CompareScalarOp *>(op));
@@ -501,7 +503,7 @@ constexpr std::array<VfIntrinsic, 4> kUnaryIntrinsics = {{
   {kLog, "vln"},
   {kExp, "vexp"},
 }};
-constexpr std::array<VfIntrinsic, 7> kBinaryIntrinsics = {{
+constexpr std::array<VfIntrinsic, 9> kBinaryIntrinsics = {{
   {kAdd, "vadd"},
   {kSub, "vsub"},
   {kMul, "vmul"},
@@ -509,6 +511,8 @@ constexpr std::array<VfIntrinsic, 7> kBinaryIntrinsics = {{
   {kHpDiv, "HpDiv"},
   {kMaximum, "vmax"},
   {kMinimum, "vmin"},
+  {kBitwiseAnd, "vand"},
+  {kBitwiseOr, "vor"},
 }};
 constexpr std::array<VfIntrinsic, 6> kCompareIntrinsics = {{
   {kEqual, "vcmp_eq"},
@@ -518,7 +522,7 @@ constexpr std::array<VfIntrinsic, 6> kCompareIntrinsics = {{
   {kLess, "vcmp_lt"},
   {kLessEqual, "vcmp_le"},
 }};
-constexpr std::array<VfIntrinsic, 8> kBinaryScalarIntrinsics = {{
+constexpr std::array<VfIntrinsic, 12> kBinaryScalarIntrinsics = {{
   {kAdds, "vadds"},
   {kMuls, "vmuls"},
   {kDivs, "vdiv"},
@@ -527,6 +531,10 @@ constexpr std::array<VfIntrinsic, 8> kBinaryScalarIntrinsics = {{
   {ksHpDiv, "HpDiv"},
   {kMaximums, "vmaxs"},
   {kMinimums, "vmins"},
+  {kBitwiseAnds, "vand"},
+  {kBitwiseOrs, "vor"},
+  {kShiftLefts, "vshls"},
+  {kShiftRights, "vshrs"},
 }};
 constexpr std::array<VfIntrinsic, 6> kCompareScalarIntrinsics = {{
   {kEquals, "vcmps_eq"},
@@ -547,7 +555,9 @@ const char *BinaryScalarIntrinsic(int op) { return FindIntrinsic(kBinaryScalarIn
 
 const char *CompareScalarIntrinsic(int op) { return FindIntrinsic(kCompareScalarIntrinsics, op); }
 
-bool IsScalarDivision(int op) { return op == kDivs || op == ksDiv || op == kHpDivs || op == ksHpDiv; }
+bool NeedsVectorScalar(int op) {
+  return op == kDivs || op == ksDiv || op == kHpDivs || op == ksHpDiv || op == kBitwiseAnds || op == kBitwiseOrs;
+}
 
 bool HasHpDiv(const VfPartition &partition) {
   return std::any_of(partition.nodes.begin(), partition.nodes.end(), [](NDObject *node) {
@@ -622,7 +632,7 @@ void AppendNodeAttributes(std::ostringstream &stream, NDObject *node) {
   } else if (node->GetObjectType() == kCompareS) {
     const auto *compare = static_cast<CompareScalarOp *>(node);
     stream << compare->GetCmpType() << ':' << compare->GetScalar();
-  } else if (node->GetObjectType() == kCast) {
+  } else if (node->GetObjectType() == kCast || node->GetObjectType() == kBitcast) {
     stream << node->lhs_->type_id_ << '>' << node->type_id_;
   }
 }
@@ -910,6 +920,10 @@ void VfCceInstructionEmitter::Emit(size_t index, const VfInstruction &instructio
     case kBinaryS:
       EmitBinaryScalar(index, instruction);
       break;
+    case kBitcast:
+      source_ << "      " << Value(instruction.node) << " = __builtin_bit_cast("
+              << VectorTypeCpp(instruction.node->type_id_) << ", " << Value(instruction.inputs[0]) << ");\n";
+      break;
     case kCast:
       EmitCast(index, instruction);
       break;
@@ -955,7 +969,7 @@ void VfCceInstructionEmitter::EmitBinaryScalar(size_t index, const VfInstruction
   auto lhs = Value(instruction.inputs[0]);
   std::string rhs;
   const char *intrinsic;
-  if (IsScalarDivision(op_type)) {
+  if (NeedsVectorScalar(op_type)) {
     intrinsic = BinaryScalarIntrinsic(op_type);
     rhs = "vscalar" + std::to_string(index);
     if (op_type == ksDiv || op_type == ksHpDiv) {
@@ -1058,6 +1072,18 @@ void VfCceInstructionEmitter::EmitFma(const VfInstruction &instruction) const {
 
 void VfCceInstructionEmitter::EmitSelect(size_t index, const VfInstruction &instruction) const {
   // ForInput order is lhs, rhs, then xhs condition.
+  // A comparison in this VF already has the FP32 lane predicate needed by vsel.
+  const auto *condition = instruction.inputs[2];
+  if (condition->type_id_ == kFloat32 && instruction.node->type_id_ == kFloat32 &&
+      (condition->GetObjectType() == kCompare || condition->GetObjectType() == kCompareS)) {
+    for (size_t i = 0; i < index; ++i) {
+      if (program_.instructions[i].node == condition) {
+        source_ << "      vsel(" << Value(instruction.node) << ", " << Value(instruction.inputs[0]) << ", "
+                << Value(instruction.inputs[1]) << ", pred" << i << ");\n";
+        return;
+      }
+    }
+  }
   source_ << "      { vector_bool select_pred" << index << "; vcmps_ne(select_pred" << index << ", "
           << Value(instruction.inputs[2]) << ", (" << DataTypeCpp(instruction.inputs[2]->type_id_) << ")0, "
           << program_.mask_name << "); vsel(" << Value(instruction.node) << ", " << Value(instruction.inputs[0]) << ", "
@@ -1155,7 +1181,7 @@ void VfCceSourceEmitter::EmitDeclarations() {
     const auto &instruction = program_.instructions[i];
     source_ << "    " << VectorTypeCpp(instruction.node->type_id_) << " v" << i << ";\n";
     if (instruction.node->GetObjectType() == kBinaryS &&
-        IsScalarDivision(static_cast<BinaryScalarOp *>(instruction.node)->GetOpType())) {
+        NeedsVectorScalar(static_cast<BinaryScalarOp *>(instruction.node)->GetOpType())) {
       source_ << "    " << VectorTypeCpp(instruction.node->type_id_) << " vscalar" << i << ";\n";
     }
     if (instruction.node->GetObjectType() == kCast && instruction.inputs[0]->type_id_ == kInt32 &&
@@ -1188,7 +1214,7 @@ void VfCceSourceEmitter::EmitBroadcastConstants() {
       continue;
     }
     const auto *binary = static_cast<BinaryScalarOp *>(instruction.node);
-    if (IsScalarDivision(binary->GetOpType())) {
+    if (NeedsVectorScalar(binary->GetOpType())) {
       source_ << "    vbr(vscalar" << i << ", " << ScalarLiteral(binary->GetScalar(), instruction.node->type_id_)
               << ");\n";
     }

@@ -30,7 +30,7 @@ Python 接口为 `k.view_load(shape, stride, type) -> NDObject`。C++ 对应带 
 | `[R]` 为每行提供一项 | `[R, W]` | `[1, 0]` |
 | `[R, H]` 跨整块和块内位置广播 | `[R, K//T, H, T]` | `[H, 0, 1, 0]` |
 
-整块示例要求 T 为正且整除 K。零步长的实际读流量取决于分块和缓冲复用，性能对照见[加载布局](../optimization/rewrite-catalog.md#如何用-view_load-减少切片和广播的物化)。
+整块示例要求 T 为正且整除 K。零步长的实际读流量取决于分块和缓冲复用，性能对照见[加载布局](../optimization/rewrite-catalog.md#使用-view_load-减少切片与广播物化)。
 
 ## gather_load
 
@@ -46,7 +46,9 @@ Python 接口为 `k.gather_load(shape, index, type, axis=0, gather_mode=0) -> ND
 
 以 `[B, N]` 的数据沿轴 1 读取为例，逐位置模式使用 `[B, M]` 索引，输出与索引同形，各行可有不同索引。按相同 rank 和非索引轴匹配的布局使用。切片模式将该轴替换成整个索引形状，所以 `[M]` 得到 `[B, M]`，`[B, M]` 得到 `[B, B, M]`。
 
-以下示例固定源表形状。动态绑定时，`input` 更新节点的形状引用；gather 另持有构图时的源形状引用，并在归一化时用它计算轴长和内层跨度。准备静态 `PyKernel` 时，`device_id` 为目标 C310 设备，`dtype` 是源的 DVM 类型，`indices` 和 `table` 都是连续 NumPy 数组。本例沿轴 1 逐位置读取，`indices` 为 int32 `[B, M]`，`table` 为源类型 `[B, N]`。
+以下示例固定源表形状。动态绑定时，`input` 更新节点的形状引用，gather 另存构图时的源形状引用并在归一化时用它计算轴长和内层跨度。示例复用时应保持源表形状和连续布局；更换源表形状时，可按新形状重新构图并核对编码范围。[输入绑定](../../../src/pybind_api.cc) · [Gather 归一化](../../../src/ops.cc) · [两种模式的 NumPy 对照](../../../tests/ut/test_gather_load.py)
+
+准备静态 `PyKernel` 时，`device_id` 为目标 C310 设备，`dtype` 是源的 DVM 类型，`indices` 和 `table` 都是连续 NumPy 数组。本例沿轴 1 逐位置读取，`indices` 为 int32 `[B, M]`，`table` 为源类型 `[B, N]`。
 
 ```python
 k = dvm.PyKernel("vector", "dev", device_id)
@@ -60,6 +62,6 @@ k.run()
 result = k.output(out)
 ```
 
-当前手写 `GatherLoad` 仅支持 C310。C310 VM 对负索引加一次轴长，仍越界时对应位置置零。以现有框架接口为参照时仍应证明合法值域和越界语义一致。若源索引为 int64，先证明值能用 int32 表示再逐元素转换，并计入入口成本。编码、维度乘积与大表排查见[索引指令范围](../debug/kernel-diagnostics.md#c310-gather_load-小表正确而大表读错时查什么)。
+当前手写 `GatherLoad` 仅支持 C310。C310 VM 对负索引加一次轴长，仍越界时对应位置置零。以现有框架接口为参照时仍应证明合法值域和越界语义一致。若源索引为 int64，先证明值能用 int32 表示再逐元素转换，并计入入口成本。编码、维度乘积与大表排查见[索引指令范围](../debug/kernel-diagnostics.md#c310-gather_load-的维度编码与寻址范围)。
 
 **先用小输入确认模式。** 源表为 `[[10, 11, 12], [20, 21, 22]]`，沿轴 1 读取。逐位置模式传入 `[[2, 0], [1, 1]]`，应得到 `[[12, 10], [21, 21]]`，第二行的重复索引也应保留。切片模式传入共享列索引 `[2, 0]`，应得到 `[[12, 10], [22, 20]]`。可先用 NumPy 的 `take_along_axis` 和 `take` 生成预期值，再在目标设备重放。

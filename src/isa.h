@@ -1558,7 +1558,7 @@ struct vGatherLoad {
   uint64_t gather_mode;
   uint64_t strategy;
   uint64_t index_scratch;
-  uint64_t index_capacity;
+  uint64_t index_capacity;  // Per buffer; SIMD Gather uses two consecutive index buffers.
   uint64_t src_scratch;
   uint64_t body_iter;
   uint64_t tail_iter;

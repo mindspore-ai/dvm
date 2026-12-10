@@ -1180,8 +1180,8 @@ void NDGatherLoad::TileCollect(NDObject *op, TileInfo &info) {
     (gather->gather_mode_ == vGatherLoad::kSliceGather ? 1 : gather->inner_size_);
   const uint64_t index_bytes = RoundUp(std::min(indices, index_reserve) * sizeof(int32_t), 32ul);
   info.ext_ws = std::max(info.ext_ws,
-    static_cast<uint32_t>(std::min(RoundUp(src, 32ul) + index_bytes, reserve_limit)));
-  info.event_reserve = std::max(info.event_reserve, 1u);
+    static_cast<uint32_t>(std::min(RoundUp(src, 32ul) + 2 * index_bytes, reserve_limit)));
+  info.event_reserve = std::max(info.event_reserve, 2u);
 }
 
 void NDGatherLoad::FoldProp(NDObject *op, PropRange &range) {
@@ -1283,7 +1283,8 @@ void NDGatherLoad::Plan(const VectorKernel &k, vGatherLoad &op) {
   uint64_t best_cost = 32 * tile_size;
   constexpr uint64_t min_index_bytes = 32 * 1024;
   if (bytes >= source_bytes + min_index_bytes) {
-    const uint64_t capacity = (bytes - source_bytes) / 32 * 8;
+    // Two index buffers, each with a 32-byte aligned start and size.
+    const uint64_t capacity = (bytes - source_bytes) / 64 * 8;
     const uint64_t outers = full + (tail != 0);
     const uint64_t cost = outers * (source_bytes + 32) + 32 * batches(capacity);
     if (cost <= best_cost) {

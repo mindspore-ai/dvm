@@ -1173,15 +1173,10 @@ void NDGatherLoad::TileCollect(NDObject *op, TileInfo &info) {
   if (gather->inner_depth_) {
     info.lead_depth = std::min(info.lead_depth, gather->inner_depth_);
   }
-  constexpr uint64_t reserve_limit = 64 * 1024;
-  constexpr uint64_t index_reserve = 64;
-  const uint64_t src = gather->gather_dim_size_ * gather->inner_size_ * ITEM_SIZE[op->type_id_];
-  const uint64_t indices = gather->gather_size_ *
-    (gather->gather_mode_ == vGatherLoad::kSliceGather ? 1 : gather->inner_size_);
-  const uint64_t index_bytes = RoundUp(std::min(indices, index_reserve) * sizeof(int32_t), 32ul);
-  info.ext_ws = std::max(info.ext_ws,
-    static_cast<uint32_t>(std::min(RoundUp(src, 32ul) + index_bytes, reserve_limit)));
-  info.event_reserve = std::max(info.event_reserve, 1u);
+  // Budget 32 KiB for the source and 16 KiB for each index buffer.
+  constexpr uint32_t workspace_bytes = 64 * 1024;
+  info.ext_ws = std::max(info.ext_ws, workspace_bytes);
+  info.event_reserve = std::max(info.event_reserve, 2u);
 }
 
 void NDGatherLoad::FoldProp(NDObject *op, PropRange &range) {
@@ -1273,6 +1268,10 @@ void NDGatherLoad::Plan(const VectorKernel &k, vGatherLoad &op) {
   const uint64_t source_bytes = RoundUp(gather_dim_size_ * inner_size_ * item_size, 32ul);
   const uint64_t per_outer = gather_size_ * inner_size_;
   const uint64_t full = tile_size / per_outer;
+  // Both SIMD paths restart index DMA at each outer boundary. On C310, SIMT
+  // wins for repeated short batches even when the workspace is large.
+  if (per_outer <= 256 && full >= 8) return;
+
   const uint64_t tail = tile_size % per_outer;
   const uint64_t full_indices = slice ? gather_size_ : per_outer;
   const uint64_t tail_indices = slice ? CeilDiv(tail, inner_size_) : tail;
@@ -1281,9 +1280,15 @@ void NDGatherLoad::Plan(const VectorKernel &k, vGatherLoad &op) {
   };
   // 4 bytes per logical index is common to all three scores.
   uint64_t best_cost = 32 * tile_size;
+  constexpr uint64_t min_workspace_bytes = 64 * 1024;
   constexpr uint64_t min_index_bytes = 32 * 1024;
-  if (bytes >= source_bytes + min_index_bytes) {
-    const uint64_t capacity = (bytes - source_bytes) / 32 * 8;
+  // C310: wide slices amortize per-row DMA, while small sources favor reuse in UB.
+  const uint64_t min_source_bytes = (item_size == 2 ? 16 : 28) * 1024;
+  const bool prefer_copy = block_copy && !op.pad_size && std::min(tile_size, inner_size_) >= 512 &&
+                           source_bytes >= min_source_bytes;
+  if (!prefer_copy && bytes >= min_workspace_bytes && bytes >= source_bytes + min_index_bytes) {
+    // Two index buffers, each with a 32-byte aligned start and size.
+    const uint64_t capacity = (bytes - source_bytes) / 64 * 8;
     const uint64_t outers = full + (tail != 0);
     const uint64_t cost = outers * (source_bytes + 32) + 32 * batches(capacity);
     if (cost <= best_cost) {

@@ -18,6 +18,7 @@
 #define _DVM_ISA_H_
 
 #include <stdint.h>
+#include "isa_mix.h"
 
 #ifdef _VM_KERNEL_
 #ifdef DVM_ARCH_GPU
@@ -314,9 +315,6 @@ enum vAtomicType {
 #define V_FFTS_GM_MIX_BACKWARD_ID 1
 #define V_INTRA_GM_MIX_FORWARD_ID 2
 #define V_INTRA_GM_MIX_BACKWARD_ID 3
-#define V_INTRA_UB_MIX_FORWARD_ID 4
-#define V_INTRA_UB_MIX_BACKWARD_ID 5
-#define V_INTRA_BLOCK_AIV_OFFSET 16
 
 // Comm related
 #define PEERMEM_FLAG_OFFSET (200 * 1024 * 1024)          // 200MB
@@ -2056,6 +2054,7 @@ struct vStoreAG {
 #define V_CUBE_FLAG_PIPELINE (1ul << 19)
 #define V_CUBE_FLAG_INPUT_A_NZ (1ul << 20)
 #define V_CUBE_FLAG_INPUT_B_NZ (1ul << 21)
+#define V_CUBE_FLAG_CONV2D (1ul << 22)
 #define V_CUBE_FLAG_DTYPE_OFFSET 30  // [30, 31]
 
 #define V_CUBE_SWIZ_VISIT_nZ 0
@@ -2103,14 +2102,19 @@ struct vCubeOp {
   uint32_t unique_id;
   uint32_t rank_size;
 
+  __aicore_inline__ uint64_t CodeSize(uint32_t flags) {
+    return sizeof(vCubeOp) + ((flags & V_CUBE_FLAG_CONV2D) ? sizeof(vConv2DTiling) : 0);
+  }
+
   __aicore_inline__ uint64_t UbInfoEncode(uint64_t xbuf, uint64_t subtile0, uint64_t subtile1) {
     return xbuf << 32 | subtile0 << 16 | subtile1;
   }
 
-  __aicore_inline__ void UbInfoDecode(uint64_t data, uint64_t &xbuf, uint64_t &subtile0, uint64_t &subtile1) {
-    subtile1 = data & 0xfffful;
-    subtile0 = (data >> 16) & 0xfffful;
-    xbuf = data >> 32;
+  __aicore_inline__ void UbInfoDecode(uint64_t data, uint64_t rows, uint64_t &ub_addr, uint64_t &rows_per_aiv) {
+    const uint64_t subtile0 = (data >> 16) & 0xfffful;
+    const uint64_t subtile1 = data & 0xfffful;
+    ub_addr = data >> 32;
+    rows_per_aiv = CeilDiv(rows, subtile0 + subtile1) * subtile0;
   }
 
   __aicore_inline__ uint32_t SwizzleEncode(uint32_t visit_type, uint32_t data) { return visit_type << 16 | data; }

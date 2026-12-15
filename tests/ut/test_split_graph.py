@@ -62,6 +62,27 @@ def test_split_static_vec(mode):
 
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+def test_split_rebind_shared_slices():
+    t = Tester("split:unify_ws")
+    src = t.load([32, 64], "float32")
+    bias = t.load([3, 32, 32], "float32")
+    x = t.slice(src, [0, 3], [32, 32])
+    y = t.slice_dim(src, 1, 6, 38)
+    first = t.store(t.mul(x, 0.5))
+    # Only x crosses areas. Its clone and y must both follow the input binding.
+    second = t.store(t.add(t.add(x, y), bias))
+    for shift in (0, 100):
+        data = np.arange(32 * 64, dtype=np.float32).reshape(32, 64) + shift
+        b = np.ones((3, 32, 32), np.float32)
+        t.input(src, data)
+        t.input(bias, b)
+        t.run()
+        assert t.check(first, data[:, 3:35] * 0.5)
+        assert t.check(second, data[:, 3:35] + data[:, 6:38] + b)
+        t.reset()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 @pytest.mark.mix
 @pytest.mark.parametrize('mode', ["split", "split:unify_ws"])
 def test_split_static_matmul_with_bias(mode):
@@ -164,6 +185,7 @@ def test_split_matmul_store(x_shape, y_shape, mode):
     x = t.matmul(x, y, False, False)
     res = np.matmul((x_data * 0.5).astype(np.float32), y_data.astype(np.float32)).astype(np.float16)
     t.store_expect(x, res)
+    t.view_store_expect(x, [1, x_shape[0]], res.T)
     x = t.add(x, 0.1)
     t.store_expect(x, res + 0.1)
     assert (t.run_check())

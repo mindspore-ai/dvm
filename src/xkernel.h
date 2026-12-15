@@ -369,8 +369,10 @@ class _SplitKernel : public VKernel {
   }
 
   void Split(NDObject *root, NDObject *dom, uint64_t pattern = 0);
+  NDObject *NewCopy(NDObject *input);
   NDObject *Exchange(NDObject *input, int to_aid);
   bool SpecFuse(EagerArea *area, std::vector<NDObject *> &stack);
+  void AllocSharedInputs(WsAllocator *ws_alloc);
   void BuildKernel(EagerVector *kernel, const EagerArea *area, WsAllocator *ws_alloc);
   void RelocBinds();
 

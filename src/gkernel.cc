@@ -26,15 +26,6 @@
 namespace dvm {
 static int sym_dump_ = -1;
 
-namespace {
-struct _GraphReloadCloner : public CloneHelper {
-  IntArrayRef *GetClone(IntArrayRef *shape) override { return shape; }
-  ScalarRef *GetClone(ScalarRef *scalar) override { return scalar; }
-  NDObject *GetClone(NDObject *op) override { return op; }
-  void SetClone(NDObject *op, NDObject *clone) override {}
-};
-}  // namespace
-
 class GraphSpliter {
  public:
   GraphSpliter() = default;
@@ -224,7 +215,7 @@ class GraphSpliter {
                 if (acc->addr_.reloc_ == nullptr) {
                   acc->addr_.Update(&acc->addr_.data);
                 }
-                _GraphReloadCloner cloner;
+                ReloadCloner cloner;
                 auto clone = static_cast<NDAccess *>(in->Clone(cloner));
                 clone->prop_id_ = area->id;
                 area->stage->StageLoad(clone, acc);

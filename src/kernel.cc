@@ -3605,13 +3605,6 @@ struct _SpecSwapViewLoad : public NDViewLoad {
   NDAccess *store_;
   ShapeWithRef stride_data_;
 };
-
-struct _ReloadCloner : public CloneHelper {
-  IntArrayRef *GetClone(IntArrayRef *shape) override { return shape; }
-  ScalarRef *GetClone(ScalarRef *scalar) override { return scalar; }
-  NDObject *GetClone(NDObject *op) override { return op; }
-  void SetClone(NDObject *op, NDObject *clone) override {}
-};
 }
 
 void SpecVecBase::SplitBuild() {
@@ -3671,7 +3664,7 @@ void SpecVecBase::SplitBuild() {
             }
           }
           if (in->IsLoad()) {
-            _ReloadCloner cloner;
+            ReloadCloner cloner;
             auto clone = in->Clone(cloner);
             if (op->obj_id_ != kReshape) {
               GetMeta(in)->recent_load = ctx_.spec_ops_.size();

@@ -448,11 +448,12 @@ int64_t FractalSchGen::CodeGen() {
     }
 
     void UpdateViewOffset(PartOffset h, PartOffset w) {
-      for (auto *op : gen_.kernel_->static_ops_) {
-        auto *acc = static_cast<NDAccess *>(op);
+      const auto &ops = gen_.kernel_->static_ops_;
+      for (size_t i = 0; i < ops.size(); ++i) {
+        auto *acc = static_cast<NDAccess *>(ops[i]);
         const auto &stride = *acc->stride_;
-        const uint32_t bcast_mask = gen_.GetBCast(op);
-        uint64_t offset = 0;
+        const uint32_t bcast_mask = gen_.GetBCast(acc);
+        uint64_t offset = base_offsets_.empty() ? 0 : base_offsets_[i];
         // A broadcast dimension has no independent GM tile. Keep its base address
         // while advancing the output and non-broadcast inputs to the next tile.
         if ((bcast_mask & (1u << h.factor_dim)) == 0) {
@@ -527,15 +528,22 @@ int64_t FractalSchGen::CodeGen() {
     uint64_t part_base_;
     uint64_t item_size_;
     int h_idx_;
+    std::vector<uint64_t> base_offsets_;
   };
 
-  for (auto op : kernel_->static_ops_) {
-    auto acc = static_cast<NDAccess *>(op);
+  FractalDunGen gen(*this, h_idx, item_size);
+  const auto &ops = kernel_->static_ops_;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    auto acc = static_cast<NDAccess *>(ops[i]);
     if (acc->stride_ == nullptr) {
       AllocStride(acc);
     }
+    // Each tile starts from the original view, not the preceding tile.
+    if (acc->offset_bytes_ != 0) {
+      if (gen.base_offsets_.empty()) gen.base_offsets_.resize(ops.size());
+      gen.base_offsets_[i] = acc->offset_bytes_;
+    }
   }
-  FractalDunGen gen(*this, h_idx, item_size);
   if (g_system.Arch() == AiCoreArch::kAiCore_C220) {
     gen.CodeGenRect(fractal_mask);
   } else {

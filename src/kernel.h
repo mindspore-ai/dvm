@@ -32,6 +32,14 @@ namespace dvm {
 class MsprofHelper;
 class IdleCleanWrap;
 
+// Reload within the same graph, retaining references to the original inputs.
+struct ReloadCloner : public CloneHelper {
+  IntArrayRef *GetClone(IntArrayRef *shape) override { return shape; }
+  ScalarRef *GetClone(ScalarRef *scalar) override { return scalar; }
+  NDObject *GetClone(NDObject *op) override { return op; }
+  void SetClone(NDObject *op, NDObject *clone) override {}
+};
+
 class Inspector {
  public:
   std::ostringstream &Warn(const char *type) {

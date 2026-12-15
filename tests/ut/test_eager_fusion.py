@@ -898,6 +898,43 @@ def test_eager_cv_with_view_load():
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 @pytest.mark.mix
+def test_eager_view_reload_after_split():
+    t = Tester("eager:unify_ws")
+    data = (np.arange(32 * 64).reshape(32, 64) % 23).astype(np.float16)
+    bias = np.ones((2, 32, 32), np.float16)
+    x = t.slice_load(data, [0, 3], [32, 32])
+    mm = t.matmul(t.load(np.eye(32, dtype=data.dtype)), x, False, False)
+    saved = t.mul(x, 0.5)
+    shifted = t.add(saved, 1.0)
+    view = data[:, 3:35]
+    t.store_expect(mm, view)
+    t.view_store_expect(saved, [1, 32], (view * 0.5).T)
+    t.store_expect(shifted, view * 0.5 + 1)
+    t.store_expect(t.add(mm, shifted), view * 1.5 + 1)
+    # The broadcast area reloads both the slice and the transposed output.
+    t.store_expect(t.add(t.add(x, saved), t.load(bias)), bias + view * 1.5)
+    t.store_expect(saved, view * 0.5)
+    assert t.run_check()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.mix
+def test_eager_matmul_view_store_shared_input():
+    t = Tester("eager:unify_ws")
+    data = (np.arange(32 * 32).reshape(32, 32) % 23).astype(np.float16)
+    mm = t.matmul(t.load(np.eye(32, dtype=data.dtype)), t.load(data), False, False)
+    left = t.add(mm, 2.0)
+    t.view_store_expect(mm, [1, 32], data.T)
+    t.store_expect(left, data + 2)
+    t.store_expect(t.add(left, t.add(mm, 1.0)), 2 * data + 3)
+    assert t.dump_r().count("ViewStore") == 1
+    assert t.run_check()
+    # One load for the transpose and one shared by both branches after fusion.
+    assert t.dump().count("= Load()") == 2
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.mix
 @pytest.mark.parametrize('mode', ["eager", "eager:lazy", "eager:lazy,unify_ws"])
 def test_eager_cv_multi_user(mode):
     t = Tester(mode)
@@ -1080,8 +1117,11 @@ def test_eager_as_strided_view_load(mode):
     x1 = t.add(x0, 0.01)
     x2 = t.as_strided(x1, shape, stride, offset)
     x3 = t.sub(x2, t.load(b0))
-    expect = _as_strided_expected(a0 + 0.01, shape, stride, offset) - b0
-    t.store_expect(x3, expect)
+    view = _as_strided_expected(a0 + 0.01, shape, stride, offset)
+    t.store_expect(x3, view - b0)
+    # Broadcast forces a second area to read the same view and its storage offset.
+    bias = np.ones((2, 1, 1, 1), np.float16)
+    t.store_expect(t.add(x2, t.load(bias)), view + bias)
     assert (t.run_check())
 
 

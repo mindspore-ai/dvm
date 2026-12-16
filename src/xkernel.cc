@@ -97,7 +97,7 @@ uint8_t *CubeKernel::DoCodeGen(uint8_t *code_ptr, uint64_t core_limit) {
     auto rhs = static_cast<NDAccess *>(cube_op_->rhs_);
     code_.BindOpFast(rhs->addr_, lhs->addr_);
   }
-  return code_ptr + sizeof(vCubeOp);
+  return code_ptr + CubeKernel::ReserveCodeSize();
 }
 
 uint64_t CubeKernel::CodeGen() {
@@ -110,11 +110,12 @@ uint64_t CubeKernel::CodeGen() {
 }
 
 void CubeKernel::Dump(std::ostringstream &oss, const std::string &indent, bool rgraph) {
+  const char *name = cube_op_->obj_id_ == kConv2DOp ? "Conv2D" : "MatMul";
   if (rgraph) {
     oss << indent << "rgraph.cube() {\n";
     std::string body_indent = indent + "  ";
     oss << body_indent << "%3" << *cube_op_->shape_ref_;
-    oss << " = MatMul(%0" << *cube_op_->lhs_->shape_ref_ << ", %1" << *cube_op_->rhs_->shape_ref_ ;
+    oss << " = " << name << "(%0" << *cube_op_->lhs_->shape_ref_ << ", %1" << *cube_op_->rhs_->shape_ref_;
     if (cube_op_->bias_) {
       oss << ", %2" << *cube_op_->bias_->shape_ref_;
     }
@@ -124,7 +125,7 @@ void CubeKernel::Dump(std::ostringstream &oss, const std::string &indent, bool r
     oss << indent << "vgraph.cube(tile_num=" << cube_op_->core_loop_ << ") {\n";
     std::string body_indent = indent + "  ";
     oss << body_indent << "%3" << cube_op_->nd_;
-    oss << " = MatMul(%0" << cube_op_->lhs_->nd_ << ", %1" << cube_op_->rhs_->nd_;
+    oss << " = " << name << "(%0" << cube_op_->lhs_->nd_ << ", %1" << cube_op_->rhs_->nd_;
     if (cube_op_->bias_) {
       oss << ", %2" << cube_op_->bias_->nd_;
     }
@@ -281,7 +282,7 @@ MixKernelBase::GenOut MixKernelBase::DoCodeGen(uint8_t *code_ptr, uint64_t core_
     code_.BindOpFast(sload_->addr_, cube_op_->output_->addr_);
   } else if (cube_op_->output_->CheckFlag(OBJ_FLAG_STAGE_IO)) {
     CubeStoreType sync_type = (cube_code->flags & V_CUBE_FLAG_OUT_FP32) ? kCubeStoreGM : g_system.GetCubeStoreType();
-    if (sync_type == kCubeStoreUB) {
+    if (cube_op_->obj_id_ == kConv2DOp || sync_type == kCubeStoreUB) {
       static_cast<NDLoad *>(sload_)->flags_ |= OBJ_FLAG_LOAD_FROM_CC;
       cube_code->flags |= V_CUBE_FLAG_STORE_UB;
     } else {
@@ -300,6 +301,24 @@ MixKernelBase::GenOut MixKernelBase::DoCodeGen(uint8_t *code_ptr, uint64_t core_
     }
   } else {
     code_.BindOpFast(sload_->addr_, cube_op_->output_->addr_);
+  }
+  const auto *conv = cube_op_->obj_id_ == kConv2DOp ? static_cast<Conv2DOp *>(cube_op_) : nullptr;
+  if (conv) {
+    // Collapse HW in memory order. Keep broadcast axes at one so Shard can
+    // reuse the channel vector across batches and spatial positions.
+    // With a single output pixel, dense loads need the same padded stride as the Cube.
+    const bool broadcast = conv->ndd_.dims[2] > 1 || (conv->IsNchw() ? conv->n_real_ : conv->m_real_) > 1;
+    for (auto op : post_fusion_->objects_) {
+      if (auto nd = op->Ndd()) {
+        auto &dims = nd->dims;
+        const bool bias = broadcast && op->obj_id_ == kLoad && conv->IsChannelBias(*op->shape_ref_);
+        dims.resize(3);
+        dims[0] = bias && conv->IsNchw() ? 1 : cube_op_->n0_;
+        dims[1] = bias && !conv->IsNchw() ? 1 : cube_op_->m0_;
+        dims[2] = bias ? 1 : cube_op_->ndd_.dims[2];
+      }
+      op->DimChanged();
+    }
   }
   ShardParam shard;
   shard.base = 0;
@@ -328,9 +347,12 @@ MixKernelBase::GenOut MixKernelBase::DoCodeGen(uint8_t *code_ptr, uint64_t core_
       auto subtile0 = (tile_num + 1) / 2;
       auto split_m = CeilDiv<uint64_t>(cube_op_->m0_, tile_num) * subtile0;
       auto aiv_m = RoundUp<uint64_t>(split_m, CubeOp::BLOCK_SIZE);
-      auto required = aiv_m * cube_op_->n0_ * ITEM_SIZE[cube_op_->type_id_];
+      // The second AIV skips the shared prefix of a 16-row L0C block.
+      auto prefix = conv ? split_m % CubeOp::BLOCK_SIZE : 0;
+      auto row_bytes = cube_op_->n0_ * ITEM_SIZE[cube_op_->type_id_];
+      auto required = (aiv_m + prefix) * row_bytes;
       if (required <= ub_budget) {
-        visit.ub_base_ = ub_end - required;
+        visit.ub_base_ = ub_end - aiv_m * row_bytes;
         break;
       }
       ub_budget = required;
@@ -839,8 +861,38 @@ MixKernel::~MixKernel() {
   }
 }
 
+void MixKernel::CheckConv2DEpilogue() const {
+  EXCEPTION_IF(!post_fusion_ || !sload_ || !cube_op_->output_->CheckFlag(OBJ_FLAG_STAGE_IO),
+               "Conv2D requires a fused pointwise consumer and a final Vector store");
+  const auto *conv = static_cast<const Conv2DOp *>(cube_op_);
+  const auto &output = *conv->shape_ref_;
+  bool has_store = false;
+  for (auto op : post_fusion_->build_ops_) {
+    switch (op->obj_id_) {
+      case kLoad:
+        EXCEPTION_IF(!conv->IsChannelBias(*op->shape_ref_) &&
+                       (op->shape_ref_->size != output.size ||
+                        !std::equal(output.data, output.data + output.size, op->shape_ref_->data)),
+                     "Conv2D epilogue loads must match the output shape or be a channel bias");
+        break;
+      case kStore:
+        has_store = true;
+        break;
+      case kUnary:
+      case kBinary:
+      case kBinaryS:
+      case kCast:
+        break;
+      default:
+        DvmException("Conv2D supports contiguous pointwise epilogues");
+    }
+  }
+  EXCEPTION_IF(!has_store, "Conv2D requires a final Vector store");
+}
+
 uint64_t MixKernel::CodeGen() {
   CubeKernel::NormalizeCube();
+  if (cube_op_->obj_id_ == kConv2DOp) CheckConv2DEpilogue();
   CubeOp::Tactics tactics;
   cube_op_->InferTactics(tactics);
   uint64_t workspace_size = 0;

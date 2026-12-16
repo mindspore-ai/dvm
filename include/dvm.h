@@ -572,6 +572,18 @@ class DVM_API Kernel {
   NDObject *MatMul(NDObject *lhs, NDObject *rhs, bool trans_a, bool trans_b, NDObject *bias);
 
   /**
+   * @brief Emit a dense FP16 3x3 convolution in a static C310 Mix kernel.
+   * @param x contiguous NHWC or NCHW input.
+   * @param weight contiguous HWCN or OIHW filter. Stride, dilation and groups are one.
+   * @param padding symmetric padding, zero or one.
+   * @param nchw use NCHW activations and OIHW weights instead of NHWC and HWCN.
+   * @return FP16 result in the input layout. The epilogue accepts full tensors and channel bias.
+   */
+  NDObject *Conv2D(NDObject *x, NDObject *weight, int64_t padding, bool nchw);
+  /// Use NHWC activations and HWCN weights.
+  NDObject *Conv2D(NDObject *x, NDObject *weight, int64_t padding = 0);
+
+  /**
    * @brief Emit a cube grouped matmul operation. support kFloat16 and kBFloat16.
    * @param lhs left input.
    * @param rhs right input.

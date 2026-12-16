@@ -1,0 +1,148 @@
+/**
+ * Copyright 2026 Huawei Technologies Co., Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "kernel_basic_intf.h"
+#include "conv_tiling.h"
+#include "isa_mix.h"
+#include "arch35/conv2d_v2.h"
+
+using Bias = ConvType<TPosition::GM, ConvFormat::ND, half>;
+using Scale = ConvType<TPosition::GM, ConvFormat::ND, uint64_t>;
+constexpr FixpipeConfig kColumnMajorUb = {CO2Layout::COLUMN_MAJOR, true};
+
+// Conv2DV2 key fields select the fmap and L1/L0 double buffering policies.
+template <uint64_t Key>
+using Config = Conv2DV1Param<Key & 3, 0, (Key >> 4) & 3, (Key >> 6) & 3,
+                             static_cast<int8_t>(conv::ConvOutputOrder::M_MODE), 0, 0, 0, 0, 0, 0>;
+
+template <bool Nchw, uint64_t Key>
+using ConvBase =
+  Conv2dBase<ConvType<TPosition::GM, Nchw ? ConvFormat::NCHW : ConvFormat::NHWC, half>,
+             ConvType<TPosition::GM, Nchw ? ConvFormat::NCHW : ConvFormat::HWCN, half>,
+             ConvType<TPosition::VECCALC, Nchw ? ConvFormat::NCHW : ConvFormat::NHWC, half>, Bias, Scale, Config<Key>>;
+
+template <bool Nchw, uint64_t Key>
+class MixConv : public ConvBase<Nchw, Key> {
+ public:
+  __aicore__ inline void Run(uint64_t x, uint64_t weight, const Conv2DTilingData &t, uint64_t ub_addr,
+                             uint64_t rows_per_aiv, uint64_t blockidx, uint64_t blocknum) {
+    this->convTilingData = &t;
+    this->convCommon.Init(this, &t, false);
+    auto &convOp = this->conv;
+    convOp.Init(&t);
+    const uint64_t tiles = t.hoDim * t.nDim;
+    for (uint64_t group = blockidx; group < t.batch * tiles; group += blocknum) {
+      // VisitMix advances through the contiguous axis first, then rows, then batch.
+      this->batchIdxStart = group / tiles;
+      this->mIdxStart = (Nchw ? group % t.hoDim : group % tiles / t.nDim) * t.singleCoreHo;
+      this->nIdxStart = (Nchw ? group % tiles / t.hoDim : group % t.nDim) * t.singleCoreCo;
+      this->singleCoreM = min(t.singleCoreHo, t.hout * t.wout - this->mIdxStart);
+      this->singleCoreN = min(uint64_t(t.singleCoreCo), t.cout - this->nIdxStart);
+      this->InitBuffer(reinterpret_cast<GM_ADDR>(x), reinterpret_cast<GM_ADDR>(weight), nullptr, nullptr, nullptr);
+      convOp.SetSingleOutputShape(this->singleCoreN, this->singleCoreM, 1);
+      convOp.SetFmapStartPosition(this->mIdxStart);
+      convOp.SetWeight(this->filterGm);
+      convOp.SetFmap(this->fmapGm);
+      convOp.ConvPreProcess();
+      while (convOp.Iterate()) {
+        StoreTile(ub_addr, rows_per_aiv, Nchw ? t.singleCoreHo : t.singleCoreCo);
+      }
+      convOp.ConvPostProcess();
+      convOp.End();
+    }
+  }
+
+ private:
+  // Unit flags release L0C in 16x16 blocks. Release every block on its last
+  // read, including blocks read only by the first AIV.
+  __aicore__ inline void CopyRows(uint64_t addr, uint64_t stride, uint64_t start, uint64_t count, unsigned sub,
+                                  bool release) {
+    constexpr auto layout = Nchw ? CO2Layout::COLUMN_MAJOR : CO2Layout::ROW_MAJOR;
+    FixpipeParamsArch3510<layout> params;
+    params.srcStride = conv::AlignB(this->singleCoreM, conv::BLOCK_L0_M);
+    params.dstStride = stride;
+    params.quantPre = QuantMode_t::F322F16;
+    params.subBlockId = sub;
+    params.unitFlag = release ? conv::UNIT_FLAG_ENABLE_WITH_FLIP : conv::UNIT_FLAG_ENABLE_ONLY;
+    LocalTensor<half> dst(TPosition::VECCALC, addr, count * stride);
+    if constexpr (Nchw) {
+      params.nSize = count;
+      params.mSize = params.srcStride;
+      params.params.srcNzC0Stride = 1;
+      params.params.dnNum = 1;
+      AscendC::Fixpipe<half, float, kColumnMajorUb>(dst, this->conv.ctx.cl0[start * params.srcStride], params);
+    } else {
+      params.mSize = count;
+      params.nSize = conv::AlignB(this->singleCoreN, conv::BLOCK_L0_N);
+      params.params.ndNum = 1;
+      AscendC::Fixpipe<half, float, conv::CFG_ROW_MAJOR_UB>(dst, this->conv.ctx.cl0[start * conv::BLOCK_L0_N], params);
+    }
+  }
+
+  __aicore__ inline void StoreTile(uint64_t ub_addr, uint64_t split, uint64_t stride) {
+    constexpr uint64_t block = conv::BLOCK_L0_N;
+    const uint64_t rows = Nchw ? this->singleCoreN : this->singleCoreM;
+    const uint64_t padded = conv::AlignB(rows, block);
+    const uint64_t boundary = split / block * block;
+    const uint64_t row_bytes = stride * sizeof(half);
+
+    wait_intra_block(PIPE_FIX, V_INTRA_UB_MIX_BACKWARD_ID);
+    if (rows <= split) {
+      CopyRows(ub_addr, stride, 0, padded, 0, true);
+    } else {
+      if (boundary) CopyRows(ub_addr, stride, 0, boundary, 0, true);
+      if (split != boundary) CopyRows(ub_addr + boundary * row_bytes, stride, boundary, block, 0, false);
+    }
+    set_intra_block(PIPE_FIX, V_INTRA_UB_MIX_FORWARD_ID);
+
+    // AIV1 skips the shared block's prefix. Even an empty tail must signal both events.
+    wait_intra_block(PIPE_FIX, V_INTRA_UB_MIX_BACKWARD_ID + V_INTRA_BLOCK_AIV_OFFSET);
+    if (rows > split) {
+      CopyRows(ub_addr - (split - boundary) * row_bytes, stride, boundary, padded - boundary, 1, true);
+    }
+    set_intra_block(PIPE_FIX, V_INTRA_UB_MIX_FORWARD_ID + V_INTRA_BLOCK_AIV_OFFSET);
+  }
+};
+
+template <bool Nchw>
+__aicore__ inline void RunConv(uint64_t key, uint64_t x, uint64_t weight, const Conv2DTilingData &t, uint64_t ub_addr,
+                               uint64_t rows_per_aiv, uint64_t blockidx, uint64_t blocknum) {
+  if (key == vConv2DTiling::M_MODE_AL1_PINGPONG) {
+    MixConv<Nchw, vConv2DTiling::M_MODE_AL1_PINGPONG> conv;
+    conv.Run(x, weight, t, ub_addr, rows_per_aiv, blockidx, blocknum);
+  } else if ((key & ~vConv2DTiling::SMALL_KERNEL) == vConv2DTiling::M_MODE) {
+    MixConv<Nchw, vConv2DTiling::M_MODE> conv;
+    conv.Run(x, weight, t, ub_addr, rows_per_aiv, blockidx, blocknum);
+  } else {
+    MixConv<Nchw, vConv2DTiling::M_MODE_L0_PINGPONG> conv;
+    conv.Run(x, weight, t, ub_addr, rows_per_aiv, blockidx, blocknum);
+  }
+}
+
+extern "C" __aicore__ void dvm_conv2d_c310(uint64_t x, uint64_t weight, __gm__ const vConv2DTiling *encoded,
+                                           uint64_t ub_addr, uint64_t rows_per_aiv, uint64_t blockidx,
+                                           uint64_t blocknum) {
+  Conv2DTilingData tiling;
+  static_assert(sizeof(tiling) == sizeof(encoded->data));
+  auto words = reinterpret_cast<uint32_t *>(&tiling);
+  auto raw = reinterpret_cast<__gm__ const uint32_t *>(encoded->data);
+  for (unsigned i = 0; i < sizeof(tiling) / sizeof(uint32_t); ++i) words[i] = raw[i];
+  if (encoded->nchw) {
+    RunConv<true>(encoded->key, x, weight, tiling, ub_addr, rows_per_aiv, blockidx, blocknum);
+  } else {
+    RunConv<false>(encoded->key, x, weight, tiling, ub_addr, rows_per_aiv, blockidx, blocknum);
+  }
+}

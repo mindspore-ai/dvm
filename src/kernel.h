@@ -299,12 +299,12 @@ class VectorKernel : public VKernel {
     return TryDupTilingImpl(update, tile_size_limit);
   }
   template <bool dyn_shape>
-  void Optimize(std::vector<NDObject *> &objects, std::vector<NDObject *> &mng) {
+  void Optimize(std::vector<NDObject *> &objects, std::vector<NDObject *> &mng, GraphTracker *tracker = nullptr) {
     if (auto opt = g_system.pass_opt_) {
       if (dyn_shape) {
         opt->RunD(objects, mng, nullptr);
       } else {
-        opt->Run(objects, mng, nullptr);
+        opt->Run(objects, mng, tracker);
       }
     }
   }
@@ -406,6 +406,7 @@ class VKernelS : public VectorKernel {
   };
   std::vector<DimTile> tiles_;
   std::vector<NDObject *> adopt_ops_;
+  GraphTracker static_rewrites_;
 };
 
 class VKernelD : public VKernelS {  // TODO: remove VKernelD

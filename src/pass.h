@@ -103,6 +103,14 @@ class BasicBlock : public ObjectList {
     return num;
   }
 
+  template <typename Predicate>
+  bool AllUsers(NDObject *object, Predicate matches) const {
+    for (auto idx = GetHead(object); idx != -1; idx = edges_[idx].next) {
+      if (!matches(edges_[idx].user)) return false;
+    }
+    return true;
+  }
+
   bool IsMultiUsers(NDObject *object) const {
     auto idx = GetHead(object);
     return idx != -1 && edges_[idx].next != -1;
@@ -208,9 +216,10 @@ void EliminateReshape(BasicBlock &bb);
 
 void AxpyFusion(BasicBlock &bb);
 
-/// @brief Fuse supported C310 pointwise subgraphs into a JIT Custom op.
+/// @brief Fuse supported C310 pointwise subgraphs and their input broadcasts into a JIT Custom op.
 /// The pass is gated by the default-off Config VF fusion switch.
 void VfFusion(BasicBlock &bb);
+void FoldVfBroadcastInputs(std::vector<NDObject *> &objects);
 
 /// @brief Optimize memory transfer operations, especially from UB (Unified Buffer) to GM (Global Memory), by
 /// reorganizing non-continuous memory segments within the UB into a continuous memory layout. This significantly speeds

@@ -1517,6 +1517,7 @@ class GraphTracker {
     }
   }
   bool Empty() const { return records_.empty(); }
+  const auto &Records() const { return records_; }
 
  protected:
   struct _Record {

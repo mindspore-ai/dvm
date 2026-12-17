@@ -686,7 +686,7 @@ class CodeGenHelper {
     forward_event_num_ = g_system.EventNum() - kernel_.tile_info_.event_reserve;
     uint64_t *code_ptr = reinterpret_cast<uint64_t *>(code_begin);
     static_xbuf_ = code_reserve;
-    dyn_xbuf_ = kernel_.local_mem_size_ - xbuf_size_;
+    dyn_xbuf_ = kernel_.local_mem_size_;
     static_remain_ = kernel_.static_ops_.size();
     if (auto comm = kernel_.comm_op_) {
       for (size_t i = 0; i < kernel_.load_num_; ++i) {
@@ -1011,15 +1011,15 @@ class CodeGenHelper {
         xbuf = free_xbuf_.Pop().first;
         return nullptr;
       }
-      if (static_xbuf_ + static_remain_ * xbuf_size_ > dyn_xbuf_) {
+      if (static_xbuf_ + (static_remain_ + 1) * xbuf_size_ > dyn_xbuf_) {
         auto &op = free_xbuf_.Pop();
         xbuf = op.first;
         return op.second;
       }
     }
-    ASSERT(static_xbuf_ <= dyn_xbuf_);
-    xbuf = dyn_xbuf_;
+    ASSERT(static_xbuf_ + xbuf_size_ <= dyn_xbuf_);
     dyn_xbuf_ -= xbuf_size_;
+    xbuf = dyn_xbuf_;
     return nullptr;
   }
 
@@ -1028,7 +1028,7 @@ class CodeGenHelper {
     static_xbuf_ += op->NeedFullXbuf() ? kernel_.tile_size_ * ITEM_SIZE[op->type_id_]
                                        : op->nd_.stride_back() * ITEM_SIZE[op->type_id_];
     static_remain_--;
-    ASSERT(static_xbuf_ <= dyn_xbuf_ + xbuf_size_);
+    ASSERT(static_xbuf_ <= dyn_xbuf_);
   }
 
   NDObject *AllocOutXBuf(NDObject *obj) {
@@ -1120,6 +1120,9 @@ class CodeGenHelper {
 #endif // DVM_ARCH_GPU
 
 void VectorKernel::BuildDomain() {
+  if (g_system.vf_fusion_ && g_system.Arch() == kAiCore_C310) {
+    pass::FoldVfBroadcastInputs(objects_);
+  }
   uint32_t one_bits = 0;
   auto select_dom = [this, &one_bits](NDObject *cand) -> bool {
     auto &dom_nd = dom_->nd_;
@@ -2713,7 +2716,7 @@ bool VKernelS::NormBuild() {
     if (!Normalize(true)) {
       return false;
     }
-    Optimize<false>(objects_, build_ops_);
+    Optimize<false>(objects_, adopt_ops_, &static_rewrites_);
     StaticInit(objects_);
     SchInit(objects_);
   }
@@ -2721,11 +2724,44 @@ bool VKernelS::NormBuild() {
   return true;
 }
 
+// Static passes rewrite inputs in place, but Clone replays the original build
+// order. Resolve pass-created producers through the first value of each
+// rewritten slot, even if several passes have since replaced that value.
+class BuildCloneHelper final : public CloneHelper {
+ public:
+  BuildCloneHelper(CloneHelper &helper, const GraphTracker &rewrites, const std::vector<NDObject *> &adopted)
+      : helper_(helper) {
+    if (rewrites.Empty()) return;
+    for (auto *op : adopted) {
+      origins_.emplace(op, nullptr);
+    }
+    for (const auto &record : rewrites.Records()) {
+      auto it = origins_.find(*record.addr);
+      if (it != origins_.end() && !it->second && !origins_.count(record.origin)) {
+        it->second = record.origin;
+      }
+    }
+  }
+
+  NDObject *GetClone(NDObject *op) override {
+    auto it = origins_.find(op);
+    return helper_.GetClone(it != origins_.end() && it->second ? it->second : op);
+  }
+  IntArrayRef *GetClone(IntArrayRef *shape) override { return helper_.GetClone(shape); }
+  ScalarRef *GetClone(ScalarRef *scalar) override { return helper_.GetClone(scalar); }
+  void SetClone(NDObject *op, NDObject *clone) override { helper_.SetClone(op, clone); }
+
+ private:
+  CloneHelper &helper_;
+  std::unordered_map<NDObject *, NDObject *> origins_;
+};
+
 void VKernelS::Clone(VKernel *base, CloneHelper &helper) {
   auto k = static_cast<VKernelS *>(base);
+  BuildCloneHelper cloner(helper, k->static_rewrites_, k->adopt_ops_);
   tiles_ = k->tiles_;
   for (auto op : k->build_ops_) {
-    Append(op->CloneUpdate(helper));
+    Append(op->CloneUpdate(cloner));
   }
 }
 
@@ -2828,13 +2864,14 @@ void _SpecVector::Append(NDObject *obj) {
 
 void _SpecVector::Clone(VKernel *base, CloneHelper &helper) {
   auto k = static_cast<_SpecVector *>(base);
+  BuildCloneHelper cloner(helper, k->static_rewrites_, k->adopt_ops_);
   for (size_t i = 0; i < k->build_ops_.size(); ++i) {
     auto op = k->build_ops_[i];
     if (op->IsSimd() && k->stage_ids_[i] != last_stage_) {
       ASSERT(k->stage_ids_[i] == last_stage_ + 1);
       Next();
     }
-    Append(op->CloneUpdate(helper));
+    Append(op->CloneUpdate(cloner));
   }
 }
 
@@ -2906,7 +2943,7 @@ uint64_t SpecVector<dyn_shape>::CodeGen() {
     if (!Normalize(true)) {
       return FallCodeGen();
     }
-    Optimize<false>(objects_, build_ops_);
+    Optimize<false>(objects_, adopt_ops_, &static_rewrites_);
     StaticInit(objects_);
     BuildDomain();
     PrepareTiling();
@@ -2953,6 +2990,19 @@ class RemapKernel : public T {
 #define INIT_SSTORE(op) do { (op)->insn_ = nullptr; } while (0)
 #define SET_SSTORE(op, st) do { (op)->insn_ = reinterpret_cast<uint64_t *>(st); } while (0)
 #define GET_SSTORE(op) reinterpret_cast<NDStore *>((op)->insn_)
+
+class SpecStageLoad : public NDLoad {
+ public:
+  explicit SpecStageLoad(NDStore *store) : NDLoad(nullptr, store->shape_ref_, store->type_id_), store_(store) {}
+  void Normalize(std::vector<NDObject *> &ops) override {
+    // A producer stage may replace the stored value during its own optimization.
+    shape_ref_ = store_->lhs_->shape_ref_;
+    NDLoad::Normalize(ops);
+  }
+
+ private:
+  NDStore *store_;
+};
 
 void _SpecVector::BuildFallKernel(bool dyn_shape) {
   struct _CloneHelper : public CloneHelper {
@@ -3075,7 +3125,7 @@ void _SpecVector::BuildFallKernel(bool dyn_shape) {
           in_stage->kernel->Append(store);
           in_stage->StageStore(store);
         }
-        load = new NDLoad(nullptr, in->shape_ref_, in->type_id_);
+        load = new SpecStageLoad(store);
         out_stage->StageLoad(load, store);
       }
       out_stage->kernel->Append(load);

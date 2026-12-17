@@ -20,6 +20,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <utility>
 #include "kernel.h"
 #include "schedule.h"
 #include "xkernel.h"
@@ -980,7 +981,7 @@ class CodeGenHelper {
   int GenFlexOpCommon(FlexOp *op) {
     int anti_num = 0;
     NDObject *anti_ops[FlexOp::kWsMax + 1];
-    auto anti = AllocOutXBuf(op);
+    auto anti = op->obj_id_ == kCustom ? AllocCustomBuf(static_cast<CustomOp *>(op), 0) : AllocOutXBuf(op);
     if (anti) anti_ops[anti_num++] = anti;
     ASSERT(op->ws_num_ <= 2);
     if (op->ws_num_ > 0) {
@@ -1016,20 +1017,22 @@ class CodeGenHelper {
 
   int CustomOpGen(CustomOp *op) {
     uint32_t dead_mask = 0;
+    NDObject *last_anti = nullptr;
     if (auto xout = op->xout_; xout != nullptr) {
       for (int i = 0; i < xout->out_num; ++i) {
-        auto item = xout->data[i];
-        if (item->flags_ & OBJ_FLAG_STC_ALLOC) {
-          AllocStaticXBuf(item);
-        } else {
-          AllocDynXBuf(item->xbuf_); // TODO: anti depend
-          if (item->flags_ & OBJ_FLAG_DEAD) {
-            dead_mask |= 1u << i;
-          }
+        auto anti = AllocCustomBuf(op, i + 1);
+        if (anti && (!last_anti || anti->index_ > last_anti->index_)) {
+          last_anti = anti;
+        }
+        if (xout->data[i]->CheckFlag(OBJ_FLAG_DEAD)) {
+          dead_mask |= 1u << i;
         }
       }
     }
     int size = GenFlexOpCommon(op);
+    if (last_anti) {
+      SimdBarrier(last_anti, op);
+    }
     if (dead_mask) {
       while (dead_mask) {
         auto idx = 31 - __builtin_clz(dead_mask);
@@ -1123,6 +1126,16 @@ class CodeGenHelper {
       return obj->reuse_dep_ ? kernel_.objects_[obj->reuse_dep_] : nullptr;
     }
     return AllocDynXBuf(obj->xbuf_);
+  }
+
+  NDObject *AllocCustomBuf(CustomOp *op, size_t output_index) {
+    auto out = op->Output(output_index);
+    auto input = op->ReuseInput(output_index);
+    if (!input || out->CheckFlag(OBJ_FLAG_STC_ALLOC)) {
+      return AllocOutXBuf(out);
+    }
+    out->xbuf_ = input->xbuf_;
+    return out->reuse_dep_ ? kernel_.objects_[out->reuse_dep_] : nullptr;
   }
 
   inline void SimdBarrier(NDObject *from, NDObject *to) {
@@ -1760,6 +1773,51 @@ static int64_t AnalyzeGpu(const std::vector<NDObject *> &objects, int *max_type 
   }
   return peak_live + static_use;
 }
+#else
+// ExtOut is allocated by its producer. Keep its storage class for the reuse decision.
+static inline void KillResult(NDObject *op) {
+  if (op->obj_id_ != kExtOut || static_cast<CustomOp *>(op->lhs_)->ReuseTable() == nullptr) {
+    OP_KILL(op);
+  }
+}
+
+// Prefer the smallest eligible input so wider inputs remain available to later outputs.
+static int SelectReuseInput(CustomOp *op, uint64_t candidates) {
+  std::pair<uint64_t, int> best{std::numeric_limits<uint64_t>::max(), -1};
+  while (candidates) {
+    const int index = __builtin_ctzll(candidates);
+    best = std::min(best, {ITEM_SIZE[op->Input(index)->type_id_], index});
+    candidates &= candidates - 1;
+  }
+  return best.second;
+}
+
+// Bits 0 and 1 of free_inputs are lhs and rhs, followed by xhs.
+// A matched input backs its output, so count the buffer only once at the peak.
+template <bool record>
+static int MatchCustomOutputs(CustomOp *custom, uint64_t &free_inputs) {
+  int reused = 0;
+  auto table = custom->ReuseTable();
+  for (size_t i = 0; i < custom->OutputCount(); ++i) {
+    auto out = custom->Output(i);
+    int input = OP_LIVE_D(out) ? SelectReuseInput(custom, table[i].input_mask & free_inputs) : -1;
+    if (input >= 0) {
+      free_inputs &= ~(1ull << input);
+      ++reused;
+    }
+    if constexpr (record) {
+      table[i].selected = input;
+      if (input >= 0) {
+        out->reuse_dep_ = 0;
+        custom->Input(input)->reuse_dep_ = out->index_;
+      }
+    }
+    if (i > 0) {
+      OP_KILL(out);
+    }
+  }
+  return reused;
+}
 #endif
 
 int64_t VectorKernel::Analyze() {
@@ -1803,8 +1861,9 @@ int64_t VectorKernel::Analyze() {
         op->flags_ |= OBJ_FLAG_DEAD;
         continue;
       }
+      const bool custom_reuse = op->obj_id_ == kCustom && static_cast<CustomOp *>(op)->ReuseTable() != nullptr;
       int reuse_flag = OP_LIVE_D(op) ? REUSE_READY : REUSE_REJECT;
-      if (!(op->flags_ & (OBJ_FLAG_WORKSPACE | OBJ_FLAG_XHS | OBJ_FLAG_XOUT))) {
+      if (!custom_reuse && !(op->flags_ & (OBJ_FLAG_WORKSPACE | OBJ_FLAG_XHS | OBJ_FLAG_XOUT))) {
         if (auto kill = op->lhs_; kill && LivenessEnd(op, kill)) {
           if (reuse_flag == REUSE_READY && LhsInplaceCheck(op)) {
             op->flags_ |= OBJ_FLAG_REUSE_LHS;
@@ -1833,6 +1892,7 @@ int64_t VectorKernel::Analyze() {
       } else {
         auto flex = static_cast<FlexOp *>(op);
         int ws_num = flex->ws_num_;
+        uint64_t free_inputs = 0;
         if (auto kill = op->lhs_; kill && LivenessEnd(op, kill)) {
           if (reuse_flag == REUSE_READY && LhsInplaceCheck(op)) {
             op->flags_ |= OBJ_FLAG_REUSE_LHS;
@@ -1847,7 +1907,7 @@ int64_t VectorKernel::Analyze() {
               flex->wss_[0] = 0;
               ws_num--;
             } else {
-              op->flags_ |= OBJ_FLAG_FREE_LHS;
+              free_inputs |= OBJ_FLAG_FREE_LHS;
             }
             cur_live++;
           }
@@ -1866,18 +1926,17 @@ int64_t VectorKernel::Analyze() {
               flex->wss_[0] = 1;
               ws_num--;
             } else {
-              op->flags_ |= OBJ_FLAG_FREE_RHS;
+              free_inputs |= OBJ_FLAG_FREE_RHS;
             }
             cur_live++;
           }
         }
         if (op->flags_ & OBJ_FLAG_XHS) {
-          auto xhs = static_cast<FlexOp *>(op)->xhs_;
-          xhs->free_mask = 0;
+          auto xhs = flex->xhs_;
           for (int i = 0; i < xhs->in_num; ++i) {
             if (LivenessEnd(op, xhs->data[i])) {
               cur_live++;
-              xhs->free_mask |= (1u << i);
+              free_inputs |= 1ull << (i + 2);
             }
           }
         }
@@ -1888,6 +1947,13 @@ int64_t VectorKernel::Analyze() {
             if (!OP_LIVE_S(xout->data[i])) flex_live++;
           }
         }
+        if (custom_reuse) {
+          flex_live -= MatchCustomOutputs<true>(static_cast<CustomOp *>(op), free_inputs);
+        }
+        op->flags_ |= free_inputs & (OBJ_FLAG_FREE_LHS | OBJ_FLAG_FREE_RHS);
+        if (flex->xhs_) {
+          flex->xhs_->free_mask = static_cast<uint32_t>(free_inputs >> 2);
+        }
         if (flex_live + ws_num > live_peak) {
           live_peak = flex_live + ws_num;
         }
@@ -1895,7 +1961,7 @@ int64_t VectorKernel::Analyze() {
       if (reuse_flag == REUSE_READY) {
         cur_live--;
       }
-      OP_KILL(op);
+      KillResult(op);
     } else if (op->IsLoad()) {
       if (!OP_LIVE(op)) {
         op->flags_ |= OBJ_FLAG_DEAD;
@@ -2018,8 +2084,9 @@ int64_t VectorKernel::PreTileSizeLimit(const std::vector<NDObject *> &objects) {
     if (!OP_LIVE(op)) {
       continue;
     }
+    const bool custom_reuse = op->obj_id_ == kCustom && static_cast<CustomOp *>(op)->ReuseTable() != nullptr;
     int reuse_flag = OP_LIVE_D(op) ? REUSE_READY : REUSE_REJECT;
-    if (!(op->flags_ & (OBJ_FLAG_WORKSPACE | OBJ_FLAG_XHS | OBJ_FLAG_XOUT))) {
+    if (!custom_reuse && !(op->flags_ & (OBJ_FLAG_WORKSPACE | OBJ_FLAG_XHS | OBJ_FLAG_XOUT))) {
       if (auto kill = op->lhs_; kill && LivenessEnd(op, kill)) {
         if (reuse_flag == REUSE_READY && LhsInplaceCheck(op)) {
           reuse_flag = REUSE_SUCC;
@@ -2040,12 +2107,15 @@ int64_t VectorKernel::PreTileSizeLimit(const std::vector<NDObject *> &objects) {
     } else {
       auto flex = static_cast<FlexOp *>(op);
       int ws_num = flex->ws_num_;
+      uint64_t free_inputs = 0;
       if (auto kill = op->lhs_; kill && LivenessEnd(op, kill)) {
         if (reuse_flag == REUSE_READY && LhsInplaceCheck(op)) {
           reuse_flag = REUSE_SUCC;
         } else {
           if (op->flags_ & OBJ_FLAG_FLEX_INPL_WS) {
             ws_num--;
+          } else {
+            free_inputs |= OBJ_FLAG_FREE_LHS;
           }
           cur_live++;
         }
@@ -2056,15 +2126,20 @@ int64_t VectorKernel::PreTileSizeLimit(const std::vector<NDObject *> &objects) {
         } else {
           if ((op->flags_ & (OBJ_FLAG_FLEX_INPL_WS | OBJ_FLAG_FLEX_REUSE_WS)) == OBJ_FLAG_FLEX_INPL_WS) {
             ws_num--;
+          } else {
+            free_inputs |= OBJ_FLAG_FREE_RHS;
           }
           cur_live++;
         }
       }
       if (op->flags_ & OBJ_FLAG_XHS) {
-        auto xhs = static_cast<FlexOp *>(op)->xhs_;
+        auto xhs = flex->xhs_;
         for (int i = 0; i < xhs->in_num; ++i) {
           if (LivenessEnd(op, xhs->data[i])) {
             cur_live++;
+            if (custom_reuse) {
+              free_inputs |= 1ull << (i + 2);
+            }
           }
         }
       }
@@ -2075,6 +2150,9 @@ int64_t VectorKernel::PreTileSizeLimit(const std::vector<NDObject *> &objects) {
           if (!OP_LIVE_S(xout->data[i])) flex_live++;
         }
       }
+      if (custom_reuse) {
+        flex_live -= MatchCustomOutputs<false>(static_cast<CustomOp *>(op), free_inputs);
+      }
       if (flex_live + ws_num > live_peak) {
         live_peak = flex_live + ws_num;
       }
@@ -2082,7 +2160,7 @@ int64_t VectorKernel::PreTileSizeLimit(const std::vector<NDObject *> &objects) {
     if (reuse_flag == REUSE_READY) {
       cur_live--;
     }
-    OP_KILL(op);
+    KillResult(op);
   }
   int64_t code_reserved = (objects.size() * V_INSN_SIZE_MAX + 1023ul) & ~511ul;  // 512B align
   int64_t xbuf_mem_size = g_system.LocalMemSize() - g_system.UbWorkspaceSize() - code_reserved;

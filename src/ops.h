@@ -1492,12 +1492,37 @@ class DVM_EXPORT CustomOp : public FlexOp {
     flags_ |= OBJ_FLAG_XOUT;
   }
 
+  NDObject *Input(size_t i) const { return i == 0 ? lhs_ : i == 1 ? rhs_ : xhs_->data[i - 2]; }
+  NDObject *Output(size_t i) { return i == 0 ? static_cast<NDObject *>(this) : xout_->data[i - 1]; }
+  size_t OutputCount() const { return xout_ ? 1 + xout_->out_num : 1; }
+
+  // One row per output, starting with the main output. Bit j permits reuse of Input(j).
+  struct ReuseEntry {
+    uint64_t input_mask{0};
+    int selected{-1};  // Assigned by liveness analysis for the current tiling.
+  };
+
+  // Register per-instance storage after setting up the inputs and outputs.
+  template <size_t N>
+  void SetReuseTable(ReuseEntry (&table)[N]) {
+    if (N < OutputCount() || (xhs_ && xhs_->in_num > 32)) {
+      return;
+    }
+    reuse_table_ = table;
+  }
+  ReuseEntry *ReuseTable() const { return reuse_table_; }
+  NDObject *ReuseInput(size_t i) const {
+    int input = reuse_table_ ? reuse_table_[i].selected : -1;
+    return input < 0 ? nullptr : Input(input);
+  }
+
   XOut *xout_{nullptr};
 
  protected:
   NDSpaceData ndd_;
   ShapeWithRef shape_;
   uint64_t func_id_{0};
+  ReuseEntry *reuse_table_{nullptr};
 };
 
 class GraphTracker {

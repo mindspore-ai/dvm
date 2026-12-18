@@ -614,5 +614,7 @@ class KernelBuilder : public Kernel {
   KernelBuilder(VKernel *k) { kernel_ = k; }
   ~KernelBuilder() { kernel_ = nullptr; }
 };
+
+bool ReduceTileInfer(const NDObject *red, const NDSpaceData *dom, int64_t tile_limit);
 }  // namespace dvm
 #endif  // _DVM_KERNEL_H_

@@ -2894,7 +2894,7 @@ void _SpecVector::Dump(std::ostringstream &oss, const std::string &indent, bool 
   }
 }
 
-static bool ReduceTileInfer(NDObject *red, const NDSpaceData *dom, int64_t tile_limit) {
+bool ReduceTileInfer(const NDObject *red, const NDSpaceData *dom, int64_t tile_limit) {
   auto &in_nd = red->lhs_->nd_.dims();
   auto &nd = red->nd_.dims();
   bool pointwise = false;
@@ -2917,9 +2917,6 @@ uint64_t SpecVector<dyn_shape>::CodeGen() {
       const_cast<NDSpaceData *>(ndd)->UpdateStride(lead_align_);
       for (auto op : post_reduces_) {
         if (ReduceTileInfer(op, ndd, tile_size_limit)) {
-          for (auto red : post_reduces_) {
-            static_cast<ReduceOp *>(red)->SetCum();
-          }
           return true;
         }
       }
@@ -2929,8 +2926,6 @@ uint64_t SpecVector<dyn_shape>::CodeGen() {
   for (auto red : post_reduces_) {
     static_cast<ReduceOp *>(red)->UnsetCum();
   }
-  int64_t live_peak = 0;
-  int64_t tile_size_limit = 0;
   if constexpr (dyn_shape) {
     Clear();
     if (static_ops_.empty()) {
@@ -2942,13 +2937,6 @@ uint64_t SpecVector<dyn_shape>::CodeGen() {
     if (!Normalize(false) || !BrokerAffine()) {
       return FallCodeGen();
     }
-    BuildDomain();
-    PrepareTiling();
-    live_peak = Analyze();
-    tile_size_limit = TileSizeLimit(live_peak);
-    if (reduce_fall_check(tile_size_limit)) {
-      return FallCodeGen();
-    }
   } else {
     BuildFallKernel(false);
     if (!Normalize(true)) {
@@ -2956,13 +2944,20 @@ uint64_t SpecVector<dyn_shape>::CodeGen() {
     }
     Optimize<false>(objects_, build_ops_);
     StaticInit(objects_);
-    BuildDomain();
-    PrepareTiling();
-    live_peak = Analyze();
-    tile_size_limit = TileSizeLimit(live_peak);
-    if (reduce_fall_check(tile_size_limit)) {
-      return FallCodeGen();
+  }
+  BuildDomain();
+  PrepareTiling();
+  int64_t live_peak = Analyze();
+  int64_t tile_size_limit = TileSizeLimit(live_peak);
+  if (reduce_fall_check(tile_size_limit)) {
+    if (auto ret = SpecReduceCodeGen(this, sch_gen_, live_peak); ret != -1) {
+      use_fall_ = false;
+      return ret;
     }
+    for (auto red : post_reduces_) {
+      static_cast<ReduceOp *>(red)->SetCum();
+    }
+    return FallCodeGen();
   }
   use_fall_ = false;
   if (unlikely(!tile_size_)) {

@@ -882,6 +882,7 @@ class NDSliceBindLoad : public NDSliceLoad {
   NDSliceBindLoad(NDAccess *input, IntArrayRef *start_ref, IntArrayRef *size_ref)
       : NDSliceLoad(nullptr, input->shape_ref_, start_ref, size_ref, input->type_id_), input_(input) {}
   uint64_t Emit(VectorKernel &k) override {
+    addr_.gm = input_->addr_.gm;  // Eager can launch directly without a relocation pass.
     k.code_.BindOpFast(addr_, input_->addr_);
     if (auto &addr = input_->addr_; addr.reloc_ == nullptr) {
       addr.Update(&addr.data);
@@ -917,11 +918,11 @@ class NDStridedSliceLoad : public NDSliceLoad {
     NDSliceLoad::Normalize(run_ops);
   }
   NDObject *Clone(CloneHelper &h) override {
-    auto shape_ref = h.GetClone(shape_ref_);
-    auto src_stride_ref = h.GetClone(src_stride_ref_);
+    auto src_ref = h.GetClone(src_ref_);
+    auto start_ref = h.GetClone(start_ref_);
     auto end_ref = h.GetClone(end_ref_);
     auto step_ref = h.GetClone(step_ref_);
-    return new NDStridedSliceLoad(addr_.gm, shape_ref, src_stride_ref, end_ref, step_ref, type_id_);
+    return new NDStridedSliceLoad(addr_.gm, src_ref, start_ref, end_ref, step_ref, type_id_);
   }
 
  private:
@@ -974,6 +975,7 @@ class NDDimSliceBindLoad : public NDDimSliceLoad {
   NDDimSliceBindLoad(NDAccess *input, int dim, ScalarRef *begin, ScalarRef *end)
       : NDDimSliceLoad(nullptr, input->shape_ref_, dim, begin, end, input->type_id_), input_(input) {}
   uint64_t Emit(VectorKernel &k) override {
+    addr_.gm = input_->addr_.gm;  // Eager can launch directly without a relocation pass.
     k.code_.BindOpFast(addr_, input_->addr_);
     if (auto &addr = input_->addr_; addr.reloc_ == nullptr) {
       addr.Update(&addr.data);
@@ -1756,7 +1758,8 @@ NDObject *Kernel::Store(void *addr, NDObject *input) {
   }
   auto ktype = kernel_->KType();
   if (ktype == KernelType::kEager) {
-    if (auto store = VKernelE::GetStore(input)) {
+    // Only an internal contiguous store can become this output without a copy.
+    if (auto store = VKernelE::GetStore(input); store && store->obj_id_ == kStore && !store->CheckFlag(OBJ_FLAG_EAGER)) {
       store->addr_.gm = addr;
       store->flags_ |= OBJ_FLAG_EAGER;
       return store;

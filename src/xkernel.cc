@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 #include "xkernel.h"
 #include "comm.h"
@@ -2111,13 +2112,28 @@ NDObject *_SplitKernel::Exchange(NDObject *input, int to_aid) {
     InitStoreInfo(store, GetArea(input));
     SetStore(input, store);
     objects_.push_back(store);
-  } else if (auto recent = GetRecentLoad(store); recent != nullptr && GetArea(recent) == to_aid) {
-    return recent;
+  } else if (auto recent = GetRecentLoad(store)) {
+    auto aid = GetArea(recent);
+    // A vector load can already belong to the destination through area fusion.
+    // Cube operands have their own relocation sites and must stay independent.
+    if (aid >= 0 && aid < area_used_ && !areas_[aid].second->dom_->IsCube()) {
+      aid = areas_[aid].second->area_id_;
+    }
+    if (aid == to_aid) {
+      return recent;
+    }
   }
-  auto load = new NDLoad(nullptr, store->shape_ref_, store->type_id_);
+  NDLoad *load;
+  if (store->obj_id_ == kViewStore) {
+    auto stride = static_cast<NDViewStore *>(store)->dst_stride_ref_;
+    load = new NDViewLoad(nullptr, store->shape_ref_, stride, store->type_id_);
+  } else {
+    load = new NDLoad(nullptr, store->shape_ref_, store->type_id_);
+  }
   SetRecentLoad(store, load);
   SetStore(load, store);
   load->Normalize(objects_);
+  load->offset_bytes_ = store->offset_bytes_;
   objects_.push_back(load);
   return load;
 }
@@ -2157,6 +2173,10 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
     auto cube_check = [this](EagerArea *c, EagerArea *v, NDObject *&input) -> bool {
       if (v->pattern_ || c->pattern_) { // reduce, view..
         return false;
+      }
+      // A saved view branch may be visited after the cube input.
+      for (auto e : exchange_cache_) {
+        if (areas_[GetArea(*e)].second->pattern_ & EagerArea::kPatView) return false;
       }
       if (input == c->dom_) {
         input = Exchange(input, v->area_id_);
@@ -2205,15 +2225,9 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
     if (max_submit_id >= 0 && max_submit_id < kAidEnd) {
       auto a = areas_[max_submit_id].second;
       if (area->FuseCheck(a, exchange_cache_) && !a->dom_->IsCube()) {
-        area->fused_.push_back(a);
-        areas_[a->area_id_].second = area;
-        area->area_id_ = a->area_id_;
-        if (!a->fused_.empty()) {
-          for (auto x : a->fused_) {
-            area->fused_.push_back(x);
-            areas_[x->area_id_].second = area;
-          }
-        }
+        // Extend the submitted producer in place. Its consumers already depend on this area.
+        a->DoFuse(area, areas_);
+        area = a;
         kernel_used_--;
       }
     }
@@ -2226,14 +2240,24 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
       NDObject *load;
       if (input->IsLoad()) {
         auto ac = static_cast<NDAccess *>(input);
-        load = new NDLoad(nullptr, ac->shape_ref_, ac->type_id_);
-        ASSERT(input->CheckFlag(OBJ_FLAG_EAGER));
-        SetStore(load, input);  // TRICK: force load entry wss alloc as swap load to update its gm
-        SetStoreSize(ac, 0);
+        // Keep the view subtype so Normalize and Emit retain slice offsets and bindings.
+        ReloadCloner cloner;
+        load = input->obj_id_ == kViewLoad ? input->Clone(cloner) : new NDLoad(nullptr, ac->shape_ref_, ac->type_id_);
+        if (input->CheckFlag(OBJ_FLAG_EAGER)) {
+          SetStore(load, input);
+          SetStoreSize(ac, 0);
+        } else {
+          // Internal views (as_strided) read the producer's store, not the first load's address.
+          SetStore(load, GetStore(input));
+        }
         load->Normalize(a->objects_);
+        static_cast<NDAccess *>(load)->offset_bytes_ = ac->offset_bytes_;
         objects_.push_back(load);
       } else {
         load = Exchange(input, area->area_id_);
+      }
+      if (load->obj_id_ == kViewLoad) {
+        area->pattern_ |= EagerArea::kPatView;
       }
       input = load;
       SetArea(load, area->area_id_);
@@ -2243,15 +2267,37 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
   }
 }
 
+NDObject *_SplitKernel::NewCopy(NDObject *input) {
+  auto copy = new CopyOp(input);
+  InitObjInfo(copy);
+  copy->Normalize(objects_);
+  objects_.push_back(copy);
+  return copy;
+}
+
 void _SplitKernel::Append(NDObject *obj) {
   obj->flags_ |= OBJ_FLAG_EAGER;  // TODO: add eager param for Normalize
   if (obj->IsStore()) {
-    obj->Normalize(objects_);
-    auto src = obj->lhs_;
+    auto &src = obj->lhs_;
     auto area_id = GetArea(src);
+    const bool view = obj->obj_id_ == kViewStore;
+    if (area_id >= 0) {
+      // Keep published outputs and the contiguous store used by Cube consumers stable.
+      auto store = GetStore(src);
+      if ((store && store->CheckFlag(OBJ_FLAG_EAGER)) || (view && (store || areas_[area_id].second->dom_->IsCube()))) {
+        src = NewCopy(src);
+        area_id = -1;
+      }
+    }
+    obj->Normalize(objects_);
     if (area_id == -1) {
-      Split(src, src);
+      Split(src, src, view ? EagerArea::kPatView : 0);
       area_id = GetArea(src);
+    } else if (view) {
+      areas_[area_id].second->pattern_ |= EagerArea::kPatView;
+    }
+    if (src->IsCube()) {
+      static_cast<CubeOp *>(src)->output_ = static_cast<NDAccess *>(obj);
     }
     SetStore(src, obj);
     InitStoreInfo(obj, area_id);
@@ -2279,6 +2325,12 @@ NDObject *_SplitKernel::AppendCube(CubeOp *mm) {
   CubeOptimizer opt(mm);
   auto &temp_ops = temp_vec_;
   auto prepare_input = [this, &temp_ops](bool is_stuff, NDObject *&input) {
+    // Cube operands have no arbitrary stride or view offset. Materialize the logical
+    // values in a vector area unless padding or bias casting already does so.
+    auto src_store = input->IsSimd() ? GetStore(input) : nullptr;
+    if (!is_stuff && (input->obj_id_ == kViewLoad || (src_store && src_store->obj_id_ == kViewStore))) {
+      input = NewCopy(input);
+    }
     if (is_stuff) {
       for (auto op : temp_ops) {
         InitObjInfo(op);
@@ -2537,6 +2589,21 @@ bool _SplitKernel::SpecFuse(EagerArea *area, std::vector<NDObject *> &stack) {
   return success;
 }
 
+void _SplitKernel::AllocSharedInputs(WsAllocator *ws_alloc) {
+  if (ctx_->gen_.size() < 2 || ctx_->kill_.empty()) {
+    return;
+  }
+  // Fusion can bring distinct loads of one store into the same kernel. An output
+  // in-place on either load could overwrite the value before the other load.
+  std::unordered_map<NDAccess *, NDAccess *> readers;
+  for (auto load : ctx_->gen_) {
+    auto store = GetStore(load);
+    if (store->addr_.gm == nullptr && readers.try_emplace(store, load).first->second != load) {
+      AllocWS(store, ws_alloc);
+    }
+  }
+}
+
 void _SplitKernel::BuildKernel(EagerVector *kernel, const EagerArea *area, WsAllocator *ws_alloc) {
   kernel->Reset(area->dom_);
   area->Build(ctx_->build_, [this, kernel](NDObject *op) {
@@ -2566,6 +2633,7 @@ void _SplitKernel::BuildKernel(EagerVector *kernel, const EagerArea *area, WsAll
     }
     SetArea(op, -1);
   });
+  AllocSharedInputs(ws_alloc);
   bool reuse_plan = false;
   for (auto gen : ctx_->gen_) {
     auto store = GetStore(gen);
@@ -2721,11 +2789,14 @@ void _SplitKernel::Dump(std::ostringstream &oss, const std::string &indent, bool
     oss << "rgraph.eager() {" << std::endl;
     if (area_used_) {
       for (auto op : objects_) {
-        if (!op->IsStore() && (op->flags_ & OBJ_FLAG_EAGER)) {
-          oss << body_indent;
-          helper.Dump(op);
-          oss << std::endl;
-          if (auto store = GetStore(op); store && store->flags_ & OBJ_FLAG_EAGER) {
+        if (!op->IsStore() && (op->CheckFlag(OBJ_FLAG_EAGER) || op->obj_id_ == kCopy)) {
+          // Internal copies are transparent in the original graph, but their outputs are not.
+          if (op->CheckFlag(OBJ_FLAG_EAGER)) {
+            oss << body_indent;
+            helper.Dump(op);
+            oss << std::endl;
+          }
+          if (auto store = GetStore(op); store && store->CheckFlag(OBJ_FLAG_EAGER)) {
             oss << body_indent;
             helper.Dump(store);
             oss << std::endl;
@@ -2947,18 +3018,16 @@ _SplitGraph:: ~_SplitGraph() {
 }
 
 void _SplitGraph::Append(NDObject *obj) {
-  if (obj->IsStore() && obj->lhs_ != build_ops_.back()) {
-    build_ops_.push_back(build_ops_.back());
-    for (size_t i = build_ops_.size() - 2; i > 0; --i) {
-      if (build_ops_[i - 1] == obj->lhs_) {
-        build_ops_[i] = obj;
-        break;
-      }
-      build_ops_[i] = build_ops_[i - 1];
-    }
-  } else {
+  if (!obj->IsStore()) {
     build_ops_.push_back(obj);
+    return;
   }
+  // Establish the contiguous output before a ViewStore creates a consumer of it.
+  auto pos = std::find_if(build_ops_.rbegin(), build_ops_.rend(), [obj](NDObject *prev) {
+    return prev == obj->lhs_ || (obj->obj_id_ == kViewStore && prev->IsStore() && prev->lhs_ == obj->lhs_);
+  });
+  ASSERT(pos != build_ops_.rend());
+  build_ops_.insert(pos.base(), obj);
 }
 
 void _SplitGraph::Normalize() {
@@ -2969,14 +3038,12 @@ void _SplitGraph::Normalize() {
       auto real_out = AppendCube(mm);
       mm->block_dim_ = reinterpret_cast<uint64_t>(real_out);
     } else {
-      op->ForInput([op](NDObject *&input) {
+      op->ForInput([](NDObject *&input) {
         if (input->IsCube()) {
           auto mm = static_cast<CubeOp *>(input);
           auto real_out = reinterpret_cast<NDObject *>(mm->block_dim_);
           if (real_out != mm) {
             input = real_out;
-          } else if (op->IsStore()) {
-            mm->output_ = static_cast<NDAccess *>(op);
           }
         }
       });
@@ -3076,10 +3143,17 @@ void SplitGraphS::Normalize() {
   SlotCodeGen(nullptr, 0);
   slot_ws_ = std::move(ctx_->slot_ws_);
   size_t slot_size = slot_ws_.size();
+  // Bound slices already belong to the emitting kernel's intrusive relocation list.
+  std::unordered_set<RelocAddr *> bound;
+  for (int i = 0; i < kernel_used_; ++i) {
+    for (auto addr = kernels_[i]->code_.bind_ops_; addr; addr = addr->bind_list_) {
+      bound.insert(addr);
+    }
+  }
   for (auto op : objects_) {
     if (!(op->IsSimd() || (op->flags_ & OBJ_FLAG_EAGER))) {
       auto &addr = static_cast<NDAccess *>(op)->addr_;
-      if (addr.data > slot_size && ios.count(addr.gm)) {
+      if (addr.data > slot_size && ios.count(addr.gm) && !bound.count(&addr)) {
         auto bind_op = reinterpret_cast<NDAccess *>(addr.gm);
         code_.BindOpFast(addr, bind_op->addr_);
       }
@@ -3150,6 +3224,7 @@ uint64_t SplitEagerLazy::AllocArea(const EagerArea *area, WsAllocator *ws_alloc)
       }
     }
   }
+  AllocSharedInputs(ws_alloc);
   bool reuse_plan = false;
   for (auto gen : ctx_->gen_) {
     auto store = GetStore(gen);

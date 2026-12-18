@@ -32,6 +32,21 @@ void NDMultiLoad::Normalize(std::vector<NDObject *> &run_ops) {
   ndd_.dims[shape_ref_->size - 1] /= comm_->GetRankSize();
 }
 
+void NDMultiLoad::Inspect(Inspector &sp) {
+  InspectDimRank(sp, "MultiLoad shape", shape_ref_);
+  if (shape_ref_ == nullptr) {
+    return;
+  }
+  for (size_t i = 0; i < shape_ref_->size; ++i) {
+    if (shape_ref_->data[i] <= 0) {
+      sp.Error("DimValue") << "MultiLoad shape[" << i << "] is " << shape_ref_->data[i] << ".\n";
+    }
+  }
+  if (comm_ != nullptr && comm_->GetRankSize() <= 0) {
+    sp.Error("DimValue") << "MultiLoad rank_size is " << comm_->GetRankSize() << ".\n";
+  }
+}
+
 uint64_t NDMultiLoad::Emit(VectorKernel &k) {
   int64_t lead_align = ndd_.lead_stride();
   uint64_t src_tile_stride_ = ndd_.stride_back() / lead_align * ndd_.lead_dim();
@@ -141,6 +156,23 @@ void ReduceScatterOp::TileCollect(NDObject *op, TileInfo &info) {
 NDObject *ReduceScatterOp::Clone(CloneHelper &h) { return new ReduceScatterOp(h.GetClone(lhs_), comm_); }
 
 void ReduceScatterOp::Dump(bool verbose, std::ostringstream &oss) { oss << "ReduceScatter"; }
+
+void ReduceScatterOp::Inspect(Inspector &sp) {
+  auto *ref = (lhs_ == nullptr) ? nullptr : lhs_->shape_ref_;
+  InspectDimRank(sp, "ReduceScatter in", ref);
+  if (ref == nullptr || ref->size == 0 || comm_ == nullptr) {
+    return;
+  }
+  auto rank_size = comm_->GetRankSize();
+  if (rank_size <= 0) {
+    sp.Error("DimValue") << "ReduceScatter rank_size is " << rank_size << ".\n";
+    return;
+  }
+  auto dim0 = ref->data[0];
+  if (dim0 > 0 && dim0 % rank_size != 0) {
+    sp.Error("DimValue") << "ReduceScatter dim0 " << dim0 << " not divisible by rank_size " << rank_size << ".\n";
+  }
+}
 
 void ReduceScatterOp::Tile(const TileParam &tp) {
   CollectRoundTile(ndd_.dims, tp, round_tile_);
@@ -326,7 +358,7 @@ void ReduceScatterOp::ShapeProp(NDObject *op, int64_t &sym_dim_next) {
 }
 
 AllReduceOpBase::AllReduceOpBase(int op_type, NDObject *input, const Communicator *comm)
-    : CommOp(input, comm, ObjectType::kAllReduce) {
+    : CommOp(input, comm, ObjectType::kAllReduce), op_type_(op_type) {
   if (op_type == ReduceType::kSum) {
     insn_id_ = GetBinaryInsnID(kAdd, type_id_ == kBFloat16 ? kFloat32 : type_id_);
   } else if (op_type == ReduceType::kMax) {
@@ -338,6 +370,13 @@ AllReduceOpBase::AllReduceOpBase(int op_type, NDObject *input, const Communicato
 }
 
 void AllReduceOpBase::Dump(bool verbose, std::ostringstream &oss) { oss << "AllReduce"; }
+
+void AllReduceOpBase::Inspect(Inspector &sp) {
+  if (op_type_ != ReduceType::kSum && op_type_ != ReduceType::kMax) {
+    sp.Error("OpType") << "AllReduce op_type " << op_type_ << " is invalid.\n";
+  }
+  InspectDimRank(sp, "AllReduce in", lhs_ == nullptr ? nullptr : lhs_->shape_ref_, true);
+}
 
 void AllReduceOpBase::Normalize(std::vector<NDObject *> &run_ops) {
   ndd_.Reset(lhs_->nd_.dims());
@@ -1077,6 +1116,13 @@ uint64_t AllGatherOp::Emit(VectorKernel &k) {
 NDObject *AllGatherOp::Clone(CloneHelper &h) { return new AllGatherOp(h.GetClone(lhs_), comm_); }
 
 void AllGatherOp::Dump(bool verbose, std::ostringstream &oss) { oss << "AllGather"; }
+
+void AllGatherOp::Inspect(Inspector &sp) {
+  size_t n = (lhs_ == nullptr || lhs_->shape_ref_ == nullptr) ? 0 : lhs_->shape_ref_->size;
+  if (n >= DimArray::kMaxDimSize) {
+    sp.Error("DimRank") << "AllGather in rank " << n << " >= " << DimArray::kMaxDimSize << ".\n";
+  }
+}
 
 void AllGatherOp::ShapeProp(NDObject *op, int64_t &sym_dim_next) {
   auto *self = static_cast<AllGatherOp *>(op);

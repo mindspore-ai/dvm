@@ -845,6 +845,29 @@ class NDSliceLoad : public NDViewLoad {
   NDSliceLoad(void *src, IntArrayRef *src_ref, IntArrayRef *start_ref, IntArrayRef *size_ref, DataType type_id)
       : NDViewLoad(src, size_ref, &stride_data_, type_id), start_ref_(start_ref), src_ref_(src_ref) {
   }
+  void Inspect(Inspector &sp) override {
+    InspectDimRank(sp, "SliceLoad src", src_ref_);
+    InspectDimRank(sp, "SliceLoad size", shape_ref_);
+    if (src_ref_ != nullptr && shape_ref_ != nullptr && src_ref_->size != shape_ref_->size) {
+      sp.Error("DimRank") << "SliceLoad size rank " << shape_ref_->size << " != src rank " << src_ref_->size << ".\n";
+    }
+    if (start_ref_ != nullptr && src_ref_ != nullptr && start_ref_->size != src_ref_->size) {
+      sp.Error("DimRank") << "SliceLoad start rank " << start_ref_->size << " != src rank " << src_ref_->size << ".\n";
+    }
+    if (src_ref_ != nullptr && shape_ref_ != nullptr && start_ref_ != nullptr) {
+      for (size_t i = 0; i < src_ref_->size && i < shape_ref_->size && i < start_ref_->size; ++i) {
+        auto src = src_ref_->data[i];
+        auto start = start_ref_->data[i];
+        auto size = shape_ref_->data[i];
+        if (src > 0 && size >= 0) {
+          auto s = start >= 0 ? start : start + src;
+          if (s < 0 || s > src || size > src - s) {
+            sp.Error("DimValue") << "SliceLoad dim " << i << " start/size out of range.\n";
+          }
+        }
+      }
+    }
+  }
   void Normalize(std::vector<NDObject *> &run_ops) {
     stride_data_[src_ref_->size - 1] = 1;
     for (size_t i = src_ref_->size - 1; i > 0; --i) {
@@ -904,6 +927,26 @@ class NDStridedSliceLoad : public NDSliceLoad {
   NDStridedSliceLoad(void *src, IntArrayRef *src_ref, IntArrayRef *start_ref, IntArrayRef *end_ref, IntArrayRef *step_ref,
                      DataType type_id = kFloat32)
       : NDSliceLoad(src, src_ref, start_ref, &shape_, type_id), end_ref_(end_ref), step_ref_(step_ref) {}
+  void Inspect(Inspector &sp) override {
+    InspectDimRank(sp, "StridedSliceLoad src", src_ref_);
+    size_t src_n = src_ref_ == nullptr ? 0 : src_ref_->size;
+    if (start_ref_ != nullptr && start_ref_->size != src_n) {
+      sp.Error("DimRank") << "StridedSliceLoad start rank " << start_ref_->size << " != src rank " << src_n << ".\n";
+    }
+    if (end_ref_ != nullptr && end_ref_->size != src_n) {
+      sp.Error("DimRank") << "StridedSliceLoad end rank " << end_ref_->size << " != src rank " << src_n << ".\n";
+    }
+    if (step_ref_ != nullptr && step_ref_->size != src_n) {
+      sp.Error("DimRank") << "StridedSliceLoad step rank " << step_ref_->size << " != src rank " << src_n << ".\n";
+    }
+    if (step_ref_ != nullptr) {
+      for (size_t i = 0; i < step_ref_->size; ++i) {
+        if (step_ref_->data[i] != 1) {
+          sp.Error("DimValue") << "StridedSliceLoad step[" << i << "] is " << step_ref_->data[i] << " (only 1 supported).\n";
+        }
+      }
+    }
+  }
   void Normalize(std::vector<NDObject *> &run_ops) {
     ASSERT(std::all_of(step_ref_->data, step_ref_->data + step_ref_->size, [](int64_t i) { return i == 1; }));
     shape_.Resize(src_ref_->size);
@@ -935,6 +978,10 @@ class NDDimSliceLoad : public NDViewLoad {
   NDDimSliceLoad(void *src, IntArrayRef *src_ref, int dim, ScalarRef *begin, ScalarRef *end, DataType type_id)
       : NDViewLoad(src, &shape_, &stride_data_, type_id), src_ref_(src_ref), dim_(dim), begin_(begin), end_(end) {
     shape_.Resize(src_ref->size);
+  }
+  void Inspect(Inspector &sp) override {
+    InspectDimRank(sp, "DimSliceLoad src", src_ref_);
+    InspectAxis(sp, "DimSliceLoad", dim_, src_ref_ == nullptr ? 0 : src_ref_->size);
   }
   void Normalize(std::vector<NDObject *> &run_ops) {
     auto dim_size = src_ref_->size;
@@ -997,6 +1044,11 @@ class SliceDimOp : public SliceOp {
       : SliceOp(input), dim_(dim), begin_(begin), end_(end) {
     sdims_.resize(1);
   }
+  void Inspect(Inspector &sp) override {
+    size_t n = (lhs_ == nullptr || lhs_->shape_ref_ == nullptr) ? 0 : lhs_->shape_ref_->size;
+    InspectDimRank(sp, "SliceDim in", n);
+    InspectAxis(sp, "SliceDim", dim_, n);
+  }
   void Normalize(std::vector<NDObject *> &run_ops) override {
     auto src_ref = lhs_->shape_ref_;
     auto dim_size = src_ref->size;
@@ -1048,6 +1100,17 @@ class MdSliceOp : public SliceOp {
  public:
   MdSliceOp(NDObject *input, IntArrayRef *start, IntArrayRef *size)
       : SliceOp(input), start_ref_(start), size_ref_(size) {}
+  void Inspect(Inspector &sp) override {
+    InspectDimRank(sp, "MdSlice size", size_ref_);
+    auto src = lhs_ == nullptr ? nullptr : lhs_->shape_ref_;
+    InspectDimRank(sp, "MdSlice in", src);
+    if (size_ref_ != nullptr && src != nullptr && size_ref_->size != src->size) {
+      sp.Error("DimRank") << "MdSlice size rank " << size_ref_->size << " != src rank " << src->size << ".\n";
+    }
+    if (start_ref_ != nullptr && src != nullptr && start_ref_->size != src->size) {
+      sp.Error("DimRank") << "MdSlice start rank " << start_ref_->size << " != src rank " << src->size << ".\n";
+    }
+  }
   void Normalize(std::vector<NDObject *> &run_ops) override {
     auto dim_size = size_ref_->size;
     shape_.Resize(dim_size);
@@ -1097,6 +1160,15 @@ class ReshapeRankOp : public ReshapeOp {
  public:
   ReshapeRankOp(NDObject *input, const Communicator *comm) : ReshapeOp(input, nullptr), comm_(comm) {
     shape_ref_ = input->shape_ref_;
+  }
+  void Inspect(Inspector &sp) override {
+    size_t n = (lhs_ == nullptr) ? 0 : lhs_->nd_.size();
+    if (n == 0) {
+      n = (lhs_ == nullptr || lhs_->shape_ref_ == nullptr) ? 0 : lhs_->shape_ref_->size;
+    }
+    if (n >= DimArray::kMaxDimSize) {
+      sp.Error("DimRank") << "ReshapeRank in rank " << n << " >= " << DimArray::kMaxDimSize << ".\n";
+    }
   }
   void Normalize(std::vector<NDObject *> &run_ops) {
     size_t last_idx = lhs_->nd_.size() - 1;

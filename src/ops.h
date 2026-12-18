@@ -591,6 +591,7 @@ class NDGlobalAccess : public NDAccess {
   uint64_t Emit(VectorKernel &k) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
 };
 
 class NDLoadDummy : public NDAccess {
@@ -626,6 +627,7 @@ class NDLoad : public NDAccess {
   NDObject *Clone(CloneHelper &h) override;
   NDAccess *CloneBind() override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
 
   NDSpaceData ndd_;
 
@@ -651,6 +653,7 @@ class NDGatherLoad : public NDLoad {
   uint64_t Emit(VectorKernel &k) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
 
   void Plan(const VectorKernel &k, vGatherLoad &op);
 
@@ -677,6 +680,7 @@ class NDViewLoad : public NDLoad {
   NDObject *Clone(CloneHelper &h) override;
   NDAccess *CloneBind() override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
   DimArray &Stride() { return src_stride_; }
 
   static void DimChanged(NDObject *op);
@@ -713,6 +717,7 @@ class NDViewStore : public NDStore {
   void Normalize(std::vector<NDObject *> &run_ops) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
   DimArray &Stride() { return dst_stride_; }
 
   static void DimChanged(NDObject *op);
@@ -732,6 +737,7 @@ class NDPadStore : public NDViewStore {
   void Normalize(std::vector<NDObject *> &run_ops) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
 
  private:
   ShapeWithRef dst_stride_data_;
@@ -855,6 +861,7 @@ class PermuteOp : public CopyOp {
   uint64_t Emit(VectorKernel &k) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
 
   const DimArray &GetNddPerm() const { return perm_; }
 
@@ -1099,6 +1106,7 @@ class PowerOp : public FlexOp {
   uint64_t Emit(VectorKernel &k) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
 
   static void ShapeProp(NDObject *op, int64_t &sym_dim_next);
 
@@ -1122,6 +1130,7 @@ class CompareOp : public FlexOp {
   uint64_t Emit(VectorKernel &k) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
   int GetCmpType() const { return cmp_op_; }
 
   static void ShapeProp(NDObject *op, int64_t &sym_dim_next);
@@ -1167,6 +1176,7 @@ class ConcatOp : public FlexOp {
   uint64_t Emit(VectorKernel &k) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
 
   static void TileCollect(NDObject *op, TileInfo &info);
   static void FoldProp(NDObject *op, PropRange &range);
@@ -1249,6 +1259,7 @@ class SplitOpM : public SplitOp {
 
   void Normalize(std::vector<NDObject *> &run_ops) override;
   NDObject *Clone(CloneHelper &h) override;
+  void Inspect(Inspector &sp) override;
 
   SplitOp *AddSibling() {
     auto sib = new SplitOp(lhs_, static_cast<int>(siblings_.size()));
@@ -1303,6 +1314,7 @@ class BroadcastOp : public FlexOp {
   uint64_t Emit(VectorKernel &k) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
   NDObject *Clone(CloneHelper &h) override;
+  void Inspect(Inspector &sp) override;
 
   static void TileCollect(NDObject *op, TileInfo &info);
   static void FoldProp(NDObject *op, PropRange &range);
@@ -1326,6 +1338,7 @@ class BroadcastScalarOp : public NDObject {
   uint64_t Emit(VectorKernel &k) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
   scode_t GetScalar() const { return scalar_; }
 
  protected:
@@ -1367,6 +1380,7 @@ class ReduceOp : public FlexOp {
   uint64_t Emit(VectorKernel &k) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
   bool KeepDims() const { return keepdims_; }
   const DimArray &RoundTile() const { return round_tile_; }
   const IntArrayRef *DimRef() const { return dims_ref_; }
@@ -1426,6 +1440,7 @@ class OneHotOp : public NDObject {
   uint64_t Emit(VectorKernel &k) override;
   NDObject *Clone(CloneHelper &h) override;
   void Dump(bool verbose, std::ostringstream &oss) override;
+  void Inspect(Inspector &sp) override;
 
   int DepthDim() const { return depth_dim_; }
 

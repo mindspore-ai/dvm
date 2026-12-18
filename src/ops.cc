@@ -762,6 +762,18 @@ NDObject *NDGlobalAccess::Clone(CloneHelper &h) {
 
 void NDGlobalAccess::Dump(bool verbose, std::ostringstream &oss) { oss << "GlobalAccess"; }
 
+void NDGlobalAccess::Inspect(Inspector &sp) {
+  InspectDimRank(sp, "GlobalAccess shape", shape_ref_, true);
+  if (shape_ref_ == nullptr) {
+    return;
+  }
+  for (size_t i = 0; i < shape_ref_->size; ++i) {
+    if (shape_ref_->data[i] < 0) {
+      sp.Error("DimValue") << "GlobalAccess shape[" << i << "] is " << shape_ref_->data[i] << ".\n";
+    }
+  }
+}
+
 NDObject *NDLoadDummy::Clone(CloneHelper &h) { return new NDLoadDummy(type_id_); }
 NDAccess *NDLoadDummy::CloneBind() { return new NDLoadDummy(type_id_); }
 
@@ -1164,6 +1176,8 @@ NDAccess *NDLoad::CloneBind() {
 
 void NDLoad::Dump(bool verbose, std::ostringstream &oss) { oss << "Load"; }
 
+void NDLoad::Inspect(Inspector &sp) { InspectDimRank(sp, "Load shape", shape_ref_, true); }
+
 void NDGatherLoad::TileCollect(NDObject *op, TileInfo &info) {
   if (!info.IsGen()) return;
   NDObject::TileCollectSimt(op, info);
@@ -1331,6 +1345,34 @@ NDObject *NDGatherLoad::Clone(CloneHelper &h) {
   return new NDGatherLoad(addr_.gm, src_shape_ref, index, axis_, type_id_, gather_mode_);
 }
 
+void NDGatherLoad::Inspect(Inspector &sp) {
+  if (index_ == nullptr) {
+    sp.Error("OpType") << "GatherLoad index is null.\n";
+    return;
+  }
+  size_t src_n = src_shape_ref_ == nullptr ? 0 : src_shape_ref_->size;
+  size_t idx_n = index_->shape_ref_ == nullptr ? 0 : index_->shape_ref_->size;
+  InspectDimRank(sp, "GatherLoad src", src_n);
+  InspectDimRank(sp, "GatherLoad index", idx_n, true);
+  InspectAxis(sp, "GatherLoad", axis_, src_n);
+  size_t out_n = gather_mode_ == vGatherLoad::kElementGather ? idx_n : (src_n == 0 ? idx_n : src_n - 1 + idx_n);
+  InspectDimRank(sp, "GatherLoad out", out_n, true);
+  // insn encodes gather_size in 16 bits
+  uint64_t gsz = 1;
+  if (gather_mode_ == vGatherLoad::kElementGather) {
+    if (idx_n > 0 && axis_ >= 0 && static_cast<size_t>(axis_) < idx_n) {
+      gsz = static_cast<uint64_t>(index_->shape_ref_->data[axis_]);
+    }
+  } else if (index_->shape_ref_ != nullptr) {
+    for (size_t i = 0; i < idx_n; ++i) {
+      gsz *= static_cast<uint64_t>(index_->shape_ref_->data[i]);
+    }
+  }
+  if (gsz > 0xfffful) {
+    sp.Error("DimValue") << "GatherLoad gather_size " << gsz << " > 65535.\n";
+  }
+}
+
 void NDGatherLoad::Dump(bool verbose, std::ostringstream &oss) {
   oss << "GatherLoad";
   if (verbose) {
@@ -1431,6 +1473,14 @@ void NDViewLoad::Dump(bool verbose, std::ostringstream &oss) {
   }
 }
 
+void NDViewLoad::Inspect(Inspector &sp) {
+  size_t n = shape_ref_ == nullptr ? 0 : shape_ref_->size;
+  InspectDimRank(sp, "ViewLoad shape", n, true);
+  if (src_stride_ref_ != nullptr && src_stride_ref_->size != 0 && src_stride_ref_->size != n) {
+    sp.Error("DimRank") << "ViewLoad stride rank " << src_stride_ref_->size << " != shape rank " << n << ".\n";
+  }
+}
+
 void NDViewStore::DimChanged(NDObject *op) {
   auto store = static_cast<NDViewStore *>(op);
   auto ref_stride = store->dst_stride_ref_;
@@ -1502,6 +1552,15 @@ void NDViewStore::Dump(bool verbose, std::ostringstream &oss) {
   }
 }
 
+void NDViewStore::Inspect(Inspector &sp) {
+  size_t n = dst_stride_ref_ == nullptr ? 0 : dst_stride_ref_->size;
+  InspectDimRank(sp, "ViewStore stride", n, true);
+  size_t nd_n = lhs_ == nullptr ? 0 : lhs_->nd_.size();
+  if (n > nd_n) {
+    sp.Error("DimRank") << "ViewStore stride rank " << n << " > nd rank " << nd_n << ".\n";
+  }
+}
+
 void NDPadStore::Normalize(std::vector<NDObject *> &run_ops) {
   auto size = lhs_->shape_ref_->size;
   shape_.Resize(size);
@@ -1523,6 +1582,13 @@ void NDPadStore::Dump(bool verbose, std::ostringstream &oss) {
   oss << "PadStore";
   if (verbose) {
     oss << "<" << pad_size_ << ">";
+  }
+}
+
+void NDPadStore::Inspect(Inspector &sp) {
+  InspectDimRank(sp, "PadStore in", lhs_ == nullptr ? nullptr : lhs_->shape_ref_);
+  if (pad_size_ < 0) {
+    sp.Error("DimValue") << "PadStore pad_size is " << pad_size_ << ".\n";
   }
 }
 
@@ -1937,11 +2003,28 @@ void ReshapeOp::Normalize(std::vector<NDObject *> &run_ops) {
 }
 
 void ReshapeOp::Inspect(Inspector &sp) {
-  size_t n = dst_shape_ref_ == nullptr ? 0 : dst_shape_ref_->size;
-  if (n == 0) {
-    sp.Error("DimRank") << "Reshape dst rank is 0.\n";
-  } else if (n > DimArray::kMaxDimSize) {
-    sp.Error("DimRank") << "Reshape dst rank " << n << " > " << DimArray::kMaxDimSize << ".\n";
+  InspectDimRank(sp, "Reshape dst", dst_shape_ref_);
+  if (dst_shape_ref_ == nullptr || dst_shape_ref_->size == 0) {
+    return;
+  }
+  bool has_neg1 = false;
+  int64_t prod = 1;
+  for (size_t i = 0; i < dst_shape_ref_->size; ++i) {
+    auto sh = dst_shape_ref_->data[i];
+    if (sh == -1) {
+      if (has_neg1) {
+        sp.Error("DimValue") << "Reshape dst has more than one -1.\n";
+        return;
+      }
+      has_neg1 = true;
+    } else if (sh < 0) {
+      sp.Error("DimValue") << "Reshape dst dim " << i << " is " << sh << ".\n";
+    } else {
+      prod *= sh;
+    }
+  }
+  if (has_neg1 && prod == 0) {
+    sp.Error("DimValue") << "Reshape infer dim divides by zero.\n";
   }
 }
 
@@ -2065,6 +2148,16 @@ void ConcatOp::Dump(bool verbose, std::ostringstream &oss) {
   if (verbose) {
     oss << '<' << cat_axis_ref_  << '>';
   }
+}
+
+void ConcatOp::Inspect(Inspector &sp) {
+  if (lhs_ == nullptr || rhs_ == nullptr) {
+    sp.Error("OpType") << "Concat requires at least 2 inputs.\n";
+    return;
+  }
+  size_t n = lhs_->shape_ref_ == nullptr ? 0 : lhs_->shape_ref_->size;
+  InspectDimRank(sp, "Concat in", n);
+  InspectAxis(sp, "Concat", cat_axis_ref_, n);
 }
 
 void ConcatOp::TileCollect(NDObject *op, TileInfo &info) {
@@ -2247,6 +2340,18 @@ NDObject *SplitOpM::Clone(CloneHelper &h) {
   return new SplitOpM(h.GetClone(lhs_), split_axis_ref_, split_size_, siblings_.size());
 }
 
+void SplitOpM::Inspect(Inspector &sp) {
+  size_t n = (lhs_ == nullptr || lhs_->shape_ref_ == nullptr) ? 0 : lhs_->shape_ref_->size;
+  InspectDimRank(sp, "Split in", n);
+  InspectAxis(sp, "Split", split_axis_ref_, n);
+  if (siblings_.size() == 0 || siblings_.size() > 120) {
+    sp.Error("DimValue") << "Split split_num " << siblings_.size() << " out of range (1..120).\n";
+  }
+  if (split_size_ <= 0) {
+    sp.Error("DimValue") << "Split split_size is " << split_size_ << ".\n";
+  }
+}
+
 uint64_t SliceOp::Emit(VectorKernel &k) {
   return EmitCopy(insn_, xbuf_, lhs_->xbuf_, ndd_.stride_back() * ITEM_SIZE[type_id_]);
 }
@@ -2320,6 +2425,21 @@ uint64_t PermuteOp::Emit(VectorKernel &k) {
 NDObject *PermuteOp::Clone(CloneHelper &h) { return new PermuteOp(h.GetClone(lhs_), h.GetClone(dims_ref_)); }
 
 void PermuteOp::Dump(bool verbose, std::ostringstream &oss) { oss << "Permute"; }
+
+void PermuteOp::Inspect(Inspector &sp) {
+  size_t in_n = (lhs_ == nullptr || lhs_->shape_ref_ == nullptr) ? 0 : lhs_->shape_ref_->size;
+  size_t dims_n = dims_ref_ == nullptr ? 0 : dims_ref_->size;
+  InspectDimRank(sp, "Permute in", in_n);
+  InspectDimRank(sp, "Permute dims", dims_n);
+  if (dims_n != in_n) {
+    sp.Error("DimRank") << "Permute dims rank " << dims_n << " != in rank " << in_n << ".\n";
+  }
+  if (dims_ref_ != nullptr) {
+    for (size_t i = 0; i < dims_n; ++i) {
+      InspectAxis(sp, "Permute dims", static_cast<int>(dims_ref_->data[i]), in_n);
+    }
+  }
+}
 
 void PermuteOp::ShapeProp(NDObject *op, int64_t &sym_dim_next) {
   auto *self = static_cast<PermuteOp *>(op);
@@ -2657,6 +2777,8 @@ void BinaryOp::Inspect(Inspector &sp) {
   if (auto id = binary_id_list[op_type_].ids[type_id_]; id == V_NONE) {
     sp.Error("NoInsn") << "binary map to none insn: op=" << op_type_ << ", dtype=" << type_id_ << ".\n";
   }
+  InspectDimRank(sp, "Binary lhs", lhs_ == nullptr ? nullptr : lhs_->shape_ref_, true);
+  InspectDimRank(sp, "Binary rhs", rhs_ == nullptr ? nullptr : rhs_->shape_ref_, true);
 }
 
 static void BinaryShapeProp(const IntArrayRef *lhs, const IntArrayRef *rhs, ShapeWithRef &shape,
@@ -2702,6 +2824,11 @@ uint64_t CompareOp::Emit(VectorKernel &k) {
   return vCompare::Encode(insn_, id, op);
 }
 
+void CompareOp::Inspect(Inspector &sp) {
+  InspectDimRank(sp, "Compare lhs", lhs_ == nullptr ? nullptr : lhs_->shape_ref_, true);
+  InspectDimRank(sp, "Compare rhs", rhs_ == nullptr ? nullptr : rhs_->shape_ref_, true);
+}
+
 void CompareOp::Dump(bool verbose, std::ostringstream &oss) {
   oss << "Compare";
   if (verbose) {
@@ -2739,6 +2866,11 @@ NDObject *PowerOp::Clone(CloneHelper &h) {
 }
 
 void PowerOp::Dump(bool verbose, std::ostringstream &oss) { oss << "Power"; }
+
+void PowerOp::Inspect(Inspector &sp) {
+  InspectDimRank(sp, "Power lhs", lhs_ == nullptr ? nullptr : lhs_->shape_ref_, true);
+  InspectDimRank(sp, "Power rhs", rhs_ == nullptr ? nullptr : rhs_->shape_ref_, true);
+}
 
 void PowerOp::ShapeProp(NDObject *op, int64_t &sym_dim_next) {
   return BinaryShapeProp(op->lhs_->shape_ref_, op->rhs_->shape_ref_, static_cast<PowerOp *>(op)->norm_.shape_,
@@ -2970,6 +3102,26 @@ uint64_t BroadcastOp::Emit(VectorKernel &k) {
 
 void BroadcastOp::Dump(bool verbose, std::ostringstream &oss) { oss << "Broadcast"; }
 
+void BroadcastOp::Inspect(Inspector &sp) {
+  InspectDimRank(sp, "Broadcast dst", dst_shape_ref_);
+  if (dst_shape_ref_ == nullptr) {
+    return;
+  }
+  size_t in_n = (lhs_ == nullptr || lhs_->shape_ref_ == nullptr) ? 0 : lhs_->shape_ref_->size;
+  size_t dst_n = dst_shape_ref_->size;
+  for (size_t i = 0; i < dst_n; ++i) {
+    auto sh = dst_shape_ref_->data[i];
+    if (sh == -1) {
+      // dst[i] maps to lhs[in_n + i - dst_n]
+      if (dst_n > in_n && i < dst_n - in_n) {
+        sp.Error("DimValue") << "Broadcast -1 at dim " << i << " has no matching lhs dim.\n";
+      }
+    } else if (sh < 0) {
+      sp.Error("DimValue") << "Broadcast dst dim " << i << " is " << sh << ".\n";
+    }
+  }
+}
+
 NDObject *BroadcastOp::Clone(CloneHelper &h) {
   return new BroadcastOp(h.GetClone(lhs_), h.GetClone(dst_shape_ref_));
 }
@@ -3074,6 +3226,8 @@ void BroadcastScalarOp::Dump(bool verbose, std::ostringstream &oss) {
     oss << ">";
   }
 }
+
+void BroadcastScalarOp::Inspect(Inspector &sp) { InspectDimRank(sp, "BroadcastS shape", shape_ref_, true); }
 
 BroadcastInt64ScalarOp::BroadcastInt64ScalarOp(uint64_t scalar, IntArrayRef *shape_ref)
     : BroadcastScalarOp(static_cast<scode_t>(scalar & 0xfffffffful), shape_ref, DataType::kInt64),
@@ -3235,6 +3389,18 @@ void ReduceOp::Dump(bool verbose, std::ostringstream &oss) {
     oss << *dims_ref_ << ", ";
     oss << std::boolalpha << keepdims_;
     oss << ">";
+  }
+}
+
+void ReduceOp::Inspect(Inspector &sp) {
+  size_t in_n = (lhs_ == nullptr || lhs_->shape_ref_ == nullptr) ? 0 : lhs_->shape_ref_->size;
+  InspectDimRank(sp, "Reduce in", in_n, true);
+  if (dims_ref_ == nullptr) {
+    return;
+  }
+  InspectDimRank(sp, "Reduce dims", dims_ref_->size, true);
+  for (size_t i = 0; i < dims_ref_->size; ++i) {
+    InspectAxis(sp, "Reduce", static_cast<int>(dims_ref_->data[i]), in_n);
   }
 }
 
@@ -3617,6 +3783,12 @@ void OneHotOp::Dump(bool verbose, std::ostringstream &oss) {
     DumpScalarCode(oss, off_value_, type_id_);
     oss << ">";
   }
+}
+
+void OneHotOp::Inspect(Inspector &sp) {
+  size_t n = (lhs_ == nullptr || lhs_->shape_ref_ == nullptr) ? 0 : lhs_->shape_ref_->size;
+  InspectDimRank(sp, "OneHot in", n, true);
+  InspectAxis(sp, "OneHot", axis_, n);
 }
 
 void OneHotOp::DimChanged(NDObject *op) {

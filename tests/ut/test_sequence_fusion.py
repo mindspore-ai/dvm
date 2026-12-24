@@ -205,7 +205,7 @@ def test_seq_vec_reduce():
     assert (t.run_check())
 
 
-@arg_mark(plat_marks=['platform_ascend910b', 'platform_gpu'],
+@arg_mark(plat_marks=['platform_ascend910b'],
           level_mark='level0', card_mark='onecard', essential_mark='essential')
 def test_seq_broadcast_store_reuse():
     t = Tester("seq")

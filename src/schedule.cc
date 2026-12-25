@@ -288,6 +288,12 @@ int64_t FractalSchGen::CodeGen() {
           return false;
         }
       }
+      // Folding a one-column tail can turn a contiguous byte store into a strided store.
+      if (w_tail_ == 1) {
+        for (size_t i = gen_.kernel_->load_num_; i < gen_.kernel_->static_ops_.size(); ++i) {
+          if (ITEM_SIZE[gen_.kernel_->static_ops_[i]->type_id_] == 1) return false;
+        }
+      }
       return true;
     }
 

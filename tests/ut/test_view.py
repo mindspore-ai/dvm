@@ -552,7 +552,7 @@ def test_view_load_x_mixed_gather_workspace(dtype):
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 @pytest.mark.parametrize("dtype", [np.float16, np.float32])
-@pytest.mark.parametrize("width, axis", [(129, 1), (257, 1), (32, 0)])
+@pytest.mark.parametrize("width, axis", [(65, 1), (129, 1), (257, 1), (32, 0)])
 def test_view_transpose_sum(dtype, width, axis):
     t = Tester("eager:unify_ws")
     data = (np.arange(width * 64) % 13 - 5).reshape(width, 64).astype(dtype)
@@ -564,7 +564,7 @@ def test_view_transpose_sum(dtype, width, axis):
 
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
-@pytest.mark.parametrize("rows, width", [(1, 257)])
+@pytest.mark.parametrize("rows, width", [(4, 8), (1, 257)])
 def test_view_transpose_compare(rows, width):
     t = Tester("eager:unify_ws")
     data = (np.arange(rows * width * 64) % 13 - 5).reshape(rows, width, 64).astype(np.float32)

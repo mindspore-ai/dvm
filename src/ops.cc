@@ -1010,7 +1010,6 @@ uint64_t NDLoad::EmitView(VectorKernel &k) {
     op.h_fractal = fold_dim[1];
     // Overlapping rows can have a negative gap. Keep it in the 32-bit field below the opcode.
     op.w_gap = static_cast<uint32_t>(fold_stride[0] - op.h_fractal * item_size);
-    op.row_stride_blocks = op.item_size == 2 || op.w_fractal <= 8 ? 1 : 2;
     op.is_width_iter = 0;
     if (tile_start > 2) {
       op.iter_size = fold_dim[2];
@@ -1034,7 +1033,12 @@ uint64_t NDLoad::EmitView(VectorKernel &k) {
       op.ws = GetDynXBufBegin(k, this);
       op.ws_size = std::min((g_system.LocalMemSize() - op.ws) / (512 * 3), op.iter_size);
       ASSERT(op.ws_size);
+      op.row_stride_blocks = op.item_size == 2 || op.w_fractal <= 8 ? 1 : 2;
     } else {
+      // Reductions and mixed-width consumers can require more than block alignment.
+      const uint64_t row_stride_bytes = ndd_.stride(0) * item_size;
+      ASSERT(row_stride_bytes % SIMD_BLOCK_SIZE == 0);
+      op.row_stride_blocks = row_stride_bytes / SIMD_BLOCK_SIZE;
       op.ws = 0;
       op.ws_size = 0;
     }

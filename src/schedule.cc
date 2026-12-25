@@ -248,7 +248,6 @@ int64_t FractalSchGen::CodeGen() {
             if (dims[j] >= min_dim_limit) {
               h_idx = static_cast<int>(j);
               item_size = type_size;
-              load->SetFlag(OBJ_FLAG_VIEW_LOAD_FRACTAL);
               fractal_mask |= 1ull << i;
             }
             break;
@@ -256,7 +255,6 @@ int64_t FractalSchGen::CodeGen() {
         }
       } else if (static_cast<size_t>(h_idx) < stride.size() && type_size == item_size && stride[h_idx] == type_size &&
                  dims[h_idx] >= min_dim_limit) {
-        load->SetFlag(OBJ_FLAG_VIEW_LOAD_FRACTAL);
         fractal_mask |= 1ull << i;
       }
     }
@@ -277,6 +275,20 @@ int64_t FractalSchGen::CodeGen() {
       int64_t h_size = space_[h_idx];
       h_body_ = h_size / h_fractal_;
       h_tail_ = h_size - h_body_ * h_fractal_;
+    }
+
+    bool CanSplit() const {
+      // Independent transpose programs cannot combine partial reductions.
+      for (auto op : gen_.kernel_->objects_) {
+        if (op->obj_id_ != kReduce) continue;
+        const auto &out = op->nd_.dims();
+        if (out.size() != space_.size()) return false;
+        if ((space_[0] > w_fractal_ && out[0] == 1) ||
+            (space_[h_idx_] > h_fractal_ && out[h_idx_] == 1)) {
+          return false;
+        }
+      }
+      return true;
     }
 
     void CodeGen(uint64_t fractal_mask) {
@@ -529,13 +541,15 @@ int64_t FractalSchGen::CodeGen() {
     int h_idx_;
   };
 
+  FractalDunGen gen(*this, h_idx, item_size);
+  if (!gen.CanSplit()) return -1;
+  FractalDunGen::SetFractal(fractal_mask, kernel_->static_ops_);
   for (auto op : kernel_->static_ops_) {
     auto acc = static_cast<NDAccess *>(op);
     if (acc->stride_ == nullptr) {
       AllocStride(acc);
     }
   }
-  FractalDunGen gen(*this, h_idx, item_size);
   if (g_system.Arch() == AiCoreArch::kAiCore_C220) {
     gen.CodeGenRect(fractal_mask);
   } else {

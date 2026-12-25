@@ -1724,7 +1724,7 @@ class EagerVector : public VectorKernel {
 
 class EagerArea {
  public:
-  enum { kPending = 0, kSubmitted };
+  enum { kPending = 0, kSubmitted, kSpecProducer };
 
   static constexpr uint64_t kPatReduce = 1;
   static constexpr uint64_t kPatView = 2;
@@ -1757,6 +1757,12 @@ class EagerArea {
 
   bool FuseCheck(EagerArea *a, const std::vector<NDObject **> &exchanges) {
     ASSERT(dom_ != nullptr);
+    // A producer reserved for SpecFuse cannot be merged into a sibling.
+    if (a->state_ == kSpecProducer) return false;
+    // A merged area can own only one pending post-fusion candidate.
+    if (a->spec_.Exist() && (spec_.Exist() || (pattern_ & (kPatReduce | kPatReshape)))) {
+      return false;
+    }
     const auto &dom_nd = dom_->nd_;
     const auto &op_nd = a->dom_->nd_;
     if (dom_nd.size() != op_nd.size()) {
@@ -1774,6 +1780,9 @@ class EagerArea {
   }
 
   void DoFuse(EagerArea *a, std::vector<std::pair<EagerArea *, EagerArea *>> &areas) {
+    // A store can split a consumer before the rest of the chain is appended.
+    // Keep its deferred producer reachable when merging that consumer.
+    if (a->spec_.Exist()) spec_ = a->spec_;
     pattern_ |= a->pattern_;
     fused_.push_back(a);
     areas[a->area_id_].second = this;
@@ -1805,7 +1814,9 @@ class EagerArea {
   }
 
   bool ReduceSpec(EagerArea *a, NDObject *op, _SplitKernel *k) {
-    if (!_SpecCheck(a, op, k)) return false;
+    // Expanding the first reduction's dropped axes would change the axes
+    // of a second reduction in the consumer area.
+    if ((pattern_ & kPatReduce) || !_SpecCheck(a, op, k)) return false;
     auto dims = static_cast<ReduceOp *>(op)->DimRef();
     int64_t in_size = op->lhs_->shape_ref_->size;
     int64_t red_dim_size = -1;
@@ -1892,6 +1903,8 @@ class EagerArea {
   }
 
   bool UnifyAffine(ReshapeOp *reshape, bool forward) {
+    // Affine unification changes dimensions, but does not remap reduction axes.
+    if (pattern_ & kPatReduce) return false;
     const DimArray &dst_dims = forward ? reshape->lhs_->nd_.dims() : reshape->nd_.dims();
     ReshapeOp::ChangeRange range;
     while (reshape->VisitChangeRange(range)) {
@@ -2010,7 +2023,7 @@ class EagerArea {
     void SetRedTile(int64_t tile) { red_tile = tile; }
     int64_t GetRedTile() const { return red_tile; }
     NDObject *op;
-    int64_t red_tile;
+    int64_t red_tile{0};
   };
   Spec spec_;
 };
@@ -2192,7 +2205,7 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
                area->ReduceSpec(a, input, this)) ||
               (input->obj_id_ == kReshape && (a->pattern_ & EagerArea::kPatReshape) &&
                area->ReshapeSpec(a, input, this))) {
-            a->state_ = EagerArea::kSubmitted;
+            a->state_ = EagerArea::kSpecProducer;
             continue;
           }
           a->state_ = EagerArea::kSubmitted;
@@ -2205,15 +2218,8 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
     if (max_submit_id >= 0 && max_submit_id < kAidEnd) {
       auto a = areas_[max_submit_id].second;
       if (area->FuseCheck(a, exchange_cache_) && !a->dom_->IsCube()) {
-        area->fused_.push_back(a);
-        areas_[a->area_id_].second = area;
+        area->DoFuse(a, areas_);
         area->area_id_ = a->area_id_;
-        if (!a->fused_.empty()) {
-          for (auto x : a->fused_) {
-            area->fused_.push_back(x);
-            areas_[x->area_id_].second = area;
-          }
-        }
         kernel_used_--;
       }
     }

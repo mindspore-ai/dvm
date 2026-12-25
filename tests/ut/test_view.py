@@ -241,6 +241,32 @@ def test_broadcast(shape, new_shape):
 
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+def test_view_transpose_broadcast_width():
+    t = Tester("eager:unify_ws")
+    data = np.arange(8, dtype=np.float32).reshape(8, 1)
+    x = t.view_load([8, 8], [1, 0], data)
+    t.store_expect(t.add(x, 0.5), np.broadcast_to(data, (8, 8)) + 0.5, eps=0)
+    t.codegen()
+    if dvm.Device.arch() != 'Gpu':
+        assert 'view_load_x.' in t.das()
+    assert t.run_check()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.skipif(dvm.Device.arch() != 'AscendC310', reason='C310 reconstructs the source stride from a negative gap')
+def test_view_transpose_negative_gap():
+    t = Tester("eager:unify_ws")
+    data = np.arange(22, dtype=np.float32)
+    x = t.view_load([8, 8], [1, 2], data)
+    indices = np.arange(8)
+    expected = data[indices[:, None] + 2 * indices]
+    t.store_expect(t.add(x, 0.5), expected + 0.5, eps=0)
+    t.codegen()
+    assert 'view_load_t.' in t.das()
+    assert t.run_check()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 def test_broadcast_tiling():
     t = Tester()
     shape, sshape, bshape = [1, 10, 1, 20, 8, 32], [1, 6, 1, 18, 7, 32], [4, 6, 8, 18, 7, 32]

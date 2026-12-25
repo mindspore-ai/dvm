@@ -91,8 +91,11 @@ class FractalSchGen : public SchGenHelper {
     return false;
 #else
     auto acc = static_cast<NDAccess *>(load);
-    return acc->stride_ != nullptr && static_cast<uint64_t>((*acc->stride_)[0]) != ITEM_SIZE[acc->type_id_] &&
-           acc->nd_[0] >= min_dim_limit;
+    if (acc->stride_ == nullptr) {
+      return false;
+    }
+    auto width_stride = static_cast<uint64_t>((*acc->stride_)[0]);
+    return width_stride != 0 && width_stride != ITEM_SIZE[acc->type_id_] && acc->nd_[0] >= min_dim_limit;
 #endif
   }
 };

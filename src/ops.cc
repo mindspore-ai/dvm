@@ -1008,7 +1008,8 @@ uint64_t NDLoad::EmitView(VectorKernel &k) {
     op.item_size = item_size;
     op.w_fractal = fold_dim[0];
     op.h_fractal = fold_dim[1];
-    op.w_gap = fold_stride[0] - op.h_fractal * item_size;
+    // Overlapping rows can have a negative gap. Keep it in the 32-bit field below the opcode.
+    op.w_gap = static_cast<uint32_t>(fold_stride[0] - op.h_fractal * item_size);
     op.row_stride_blocks = op.item_size == 2 || op.w_fractal <= 8 ? 1 : 2;
     op.is_width_iter = 0;
     if (tile_start > 2) {

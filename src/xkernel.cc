@@ -2167,6 +2167,16 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
       v->pattern_ |= EagerArea::kPatCubeVec;
       return true;
     };
+    // Do not merge a deferred consumer with a second use of its producer.
+    // The exchange load would read from the kernel being built.
+    auto reuses_producer = [this](EagerArea *other) {
+      if (!other->spec_.Exist() || exchange_cache_.size() < 2) return false;
+      auto producer = areas_[GetArea(other->spec_.op)].second;
+      for (auto edge : exchange_cache_) {
+        if (areas_[GetArea(*edge)].second == producer) return true;
+      }
+      return false;
+    };
     constexpr int kAidEnd = 100000;
     int max_submit_id = -1;
     size_t eidx = 0;
@@ -2182,7 +2192,8 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
       }
       if (a->state_ == EagerArea::kPending) {
         max_submit_id = kAidEnd;
-        if (area->FuseCheck(a, exchange_cache_) && (!a->dom_->IsCube() || cube_check(a, area, input))) {
+        if (area->FuseCheck(a, exchange_cache_) && !reuses_producer(a) &&
+            (!a->dom_->IsCube() || cube_check(a, area, input))) {
           area->DoFuse(a, areas_);
           kernel_used_--;
           continue;
@@ -2202,7 +2213,7 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
       }
       exchange_cache_[eidx++] = exchange;
     }
-    if (max_submit_id >= 0 && max_submit_id < kAidEnd) {
+    if (max_submit_id >= 0 && max_submit_id < kAidEnd && !reuses_producer(areas_[max_submit_id].second)) {
       auto a = areas_[max_submit_id].second;
       if (area->FuseCheck(a, exchange_cache_) && !a->dom_->IsCube()) {
         area->fused_.push_back(a);
@@ -2474,6 +2485,13 @@ class ReduceAffiner {
 bool _SplitKernel::SpecFuse(EagerArea *area, std::vector<NDObject *> &stack) {
   if (area->spec_.op->obj_id_ == ObjectType::kReshape) {
     auto reshape = static_cast<ReshapeOp *>(area->spec_.op);
+    // Split may replace an input with an exchange load after Normalize.
+    // Follow the current input chain before UnifyAffine mutates its dimensions.
+    if (reshape->lhs_->SharedNdd()) {
+      auto source = reshape->lhs_->lhs_;
+      while (source->SharedNdd()) source = source->lhs_;
+      reshape->lhs_->nd_.data = source->nd_.data;
+    }
     auto spec = areas_[GetArea(reshape)].second;
     if (spec->UnifyAffine(reshape, false) || area->UnifyAffine(reshape, true)) {
       area->DoFuse(spec, areas_);

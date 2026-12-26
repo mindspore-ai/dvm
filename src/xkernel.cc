@@ -2104,12 +2104,30 @@ _SplitKernel::~_SplitKernel() {
 
 NDObject *_SplitKernel::Exchange(NDObject *input, int to_aid) {
   ASSERT(!input->IsLoad());
-  NDAccess *store = GetStore(input);
+  auto output = GetStore(input);
+  auto store = output;
+  if (output && output->obj_id_ != kStore) {
+    // Keep the original output on input. Cache the dense exchange store on
+    // the output so that all consumers share one copy.
+    store = GetStore(output);
+    if (!store) {
+      auto copy = new CopyOp(input);
+      auto aid = GetArea(input);
+      InitObjInfo(copy, aid);
+      copy->Normalize(temp_vec_);
+      objects_.push_back(copy);
+      areas_[aid].second->objects_.push_back(copy);
+      input = copy;
+    }
+  }
   if (store == nullptr) {
     store = new NDStore(nullptr, input);
     store->Normalize(temp_vec_);
     InitStoreInfo(store, GetArea(input));
     SetStore(input, store);
+    if (output) {
+      SetStore(output, store);
+    }
     objects_.push_back(store);
   } else if (auto recent = GetRecentLoad(store); recent != nullptr && GetArea(recent) == to_aid) {
     return recent;

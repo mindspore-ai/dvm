@@ -893,6 +893,24 @@ def test_eager_strided_input_reload(mode):
 
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize("mode, inplace", [("eager:unify_ws", True), ("split:unify_ws", False)])
+def test_eager_inplace_view_reload(mode, inplace):
+    """Keep the original view output and share one dense copy across broadcast consumers."""
+    t = Tester(mode)
+    data = np.arange(16 * 16, dtype=np.float32).reshape(16, 16)
+    value = t.mul(t.load(data), 0.5)
+    store = t.view_store_expect(value, [1, 16], (data * 0.5).T)
+    if inplace:
+        t.set_store_inplace(store)
+    for n in (2, 3):
+        bias = np.ones((n, 16, 16), np.float32)
+        t.store_expect(t.add(value, t.load(bias)), data * 0.5 + bias)
+    assert "ViewStore" in t.dump_r()
+    assert t.run_check()
+    assert t.dump().count("= Copy(") == 1
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 @pytest.mark.mix
 def test_eager_cv_with_view_load():
     t = Tester("eager")

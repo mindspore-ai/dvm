@@ -275,6 +275,68 @@ def test_eager_reduce_no_keepdims_store(mode, shape, axes):
     assert t.output(out).shape == expect.shape
 
 
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
+@pytest.mark.parametrize('producer', ['reduce', 'reshape'])
+def test_eager_post_fusion_saved_consumer(mode, producer):
+    """A store splits the first consumer before a later output reuses it."""
+    t = Tester(mode)
+    data = (np.arange(32 * 16 * 8, dtype=np.float32).reshape(32, 16, 8) % 19 - 9) / 16
+    x = t.load(data)
+    if producer == 'reduce':
+        value = t.sum(t.abs(x), [2], False)
+        expected = np.abs(data).sum(axis=2)
+    else:
+        value = t.reshape(t.add(x, 1.0), [32, 128])
+        expected = (data + 1).reshape(32, 128)
+    scaled = t.mul(value, 0.5)
+    t.store_expect(scaled, expected * 0.5, eps=0)
+    t.store_expect(t.add(scaled, 1.0), expected * 0.5 + 1, eps=0)
+    assert t.run_check()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
+def test_eager_post_fusion_second_reduce(mode):
+    """The second sum uses the rank after the first sum drops its axis."""
+    t = Tester(mode)
+    data = (np.arange(32 * 16 * 8, dtype=np.float32).reshape(32, 16, 8) % 19 - 9) / 16
+    scaled = t.mul(t.sum(t.abs(t.load(data)), [2], False), 0.5)
+    expected = np.abs(data).sum(axis=2) * 0.5
+    t.store_expect(t.sum(scaled, [1], False), expected.sum(axis=1), eps=0)
+    t.store_expect(scaled, expected, eps=0)
+    assert t.run_check()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
+def test_eager_post_fusion_shared_load(mode):
+    """A sibling sum reads the same input while the first sum awaits fusion."""
+    t = Tester(mode)
+    data = (np.arange(128 * 32, dtype=np.float32).reshape(128, 32) % 19 - 9) / 16
+    x = t.load(data)
+    first = t.cast(t.sum(x, [1], False), 'float16')
+    shifted = t.add(t.reshape(first, [1, 128]), 1.0)
+    second = t.cast(t.sum(x, [1], False), 'float16')
+    expected = data.sum(axis=1).astype(np.float16)
+    t.store_expect(shifted, expected[None, :] + 1, eps=0)
+    t.store_expect(second, expected, eps=0)
+    t.store_expect(t.add(second, first), expected + expected, eps=0)
+    assert t.run_check()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
+def test_eager_post_fusion_reshape_reduce_axis(mode):
+    """A sliced input cannot be flattened by changing the consumer's reduction domain."""
+    t = Tester(mode)
+    data = (np.arange(32 * 10 * 8, dtype=np.float32).reshape(32, 10, 8) % 17 - 8) / 16
+    sliced = t.view_load([32, 8, 8], [80, 8, 1], data, 8)
+    flat = t.reshape(t.add(sliced, 1.0), [2048])
+    t.store_expect(t.sum(flat, [0], False), np.asarray((data[:, 1:9, :] + 1).sum()), eps=0)
+    assert t.run_check()
+
+
 @arg_mark(plat_marks=['platform_ascend910b', 'platform_gpu'],
           level_mark='level0', card_mark='onecard', essential_mark='essential')
 def test_eager_reduce_multi_user():

@@ -1747,7 +1747,8 @@ uint64_t NDStore::EmitView(VectorKernel &k, uint64_t *insn) {
   fold_stride.resize(fold_idx + 1);
   int64_t item_size = ITEM_SIZE[type_id_];
   if (fold_stride[0] != item_size) {
-    EXCEPTION_IF(item_size != 2 && item_size != 4, "view store x only support itemsize 2\4");
+    const bool store_bool = type_id_ == kBool && g_system.Arch() == kAiCore_C310;
+    EXCEPTION_IF(item_size != 2 && item_size != 4 && !store_bool, "Unsupported data type for ViewStoreX");
     ASSERT(fold_stride[0] != 0);
     vViewStoreX op;
     op.xn = lhs_->xbuf_;

@@ -1724,7 +1724,7 @@ class EagerVector : public VectorKernel {
 
 class EagerArea {
  public:
-  enum { kPending = 0, kSubmitted };
+  enum { kPending = 0, kSubmitted, kSpecProducer };
 
   static constexpr uint64_t kPatReduce = 1;
   static constexpr uint64_t kPatView = 2;
@@ -1760,6 +1760,8 @@ class EagerArea {
     if ((pattern_ & kPatCubeVec) && a->pattern_) {
       return false;
     }
+    // A producer reserved for SpecFuse cannot be merged into a sibling.
+    if (a->state_ == kSpecProducer) return false;
     // A merged area can own only one pending post-fusion candidate.
     if (a->spec_.Exist() && (spec_.Exist() || (pattern_ & (kPatReduce | kPatReshape)))) {
       return false;
@@ -2206,7 +2208,7 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
                area->ReduceSpec(a, input, this)) ||
               (input->obj_id_ == kReshape && (a->pattern_ & EagerArea::kPatReshape) &&
                area->ReshapeSpec(a, input, this))) {
-            a->state_ = EagerArea::kSubmitted;
+            a->state_ = EagerArea::kSpecProducer;
             continue;
           }
           a->state_ = EagerArea::kSubmitted;

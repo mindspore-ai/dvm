@@ -295,6 +295,23 @@ def test_eager_post_fusion_saved_consumer(mode, producer):
     assert t.run_check()
 
 
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
+def test_eager_post_fusion_shared_load(mode):
+    """A sibling sum reads the same input while the first sum awaits fusion."""
+    t = Tester(mode)
+    data = (np.arange(128 * 32, dtype=np.float32).reshape(128, 32) % 19 - 9) / 16
+    x = t.load(data)
+    first = t.cast(t.sum(x, [1], False), 'float16')
+    shifted = t.add(t.reshape(first, [1, 128]), 1.0)
+    second = t.cast(t.sum(x, [1], False), 'float16')
+    expected = data.sum(axis=1).astype(np.float16)
+    t.store_expect(shifted, expected[None, :] + 1, eps=0)
+    t.store_expect(second, expected, eps=0)
+    t.store_expect(t.add(second, first), expected + expected, eps=0)
+    assert t.run_check()
+
+
 @arg_mark(plat_marks=['platform_ascend910b', 'platform_gpu'],
           level_mark='level0', card_mark='onecard', essential_mark='essential')
 def test_eager_reduce_multi_user():

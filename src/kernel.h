@@ -70,6 +70,19 @@ inline void InspectAxis(Inspector &sp, const char *tag, int axis, size_t rank) {
   }
 }
 
+inline int64_t InspectFoldIndex(int64_t v, int64_t dim_size) { return v >= 0 ? v : v + dim_size; }
+
+inline void InspectSliceIndex(Inspector &sp, const char *tag, const char *name, int64_t raw, int64_t dim_size,
+                              bool clamp_high) {
+  if (dim_size < 0) {
+    return;
+  }
+  int64_t v = InspectFoldIndex(raw, dim_size);
+  if (v < 0 || (!clamp_high && v > dim_size)) {
+    sp.Error("DimValue") << tag << " " << name << " " << raw << " out of range for dim size " << dim_size << ".\n";
+  }
+}
+
 #define K_FLAG_BEGIN ((uint32_t)KernelFlag::kSpeculate)
 #define K_FLAG_SIMT (K_FLAG_BEGIN << 1)
 

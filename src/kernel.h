@@ -42,46 +42,12 @@ class Inspector {
     oss_ << "[E][" << type << "] ";
     return oss_;
   }
+  void DimRank(const char *tag, size_t n, bool allow_zero = false);
+  void DimRank(const char *tag, const IntArrayRef *ref, bool allow_zero = false);
+  void Axis(const char *tag, int axis, size_t rank);
+  void SliceIndex(const char *tag, const char *name, int64_t raw, int64_t dim_size, bool clamp_high);
   std::ostringstream oss_;
 };
-
-inline void InspectDimRank(Inspector &sp, const char *tag, size_t n, bool allow_zero = false) {
-  if (n == 0) {
-    if (!allow_zero) {
-      sp.Error("DimRank") << tag << " rank is 0.\n";
-    }
-  } else if (n > DimArray::kMaxDimSize) {
-    sp.Error("DimRank") << tag << " rank " << n << " > " << DimArray::kMaxDimSize << ".\n";
-  }
-}
-
-inline void InspectDimRank(Inspector &sp, const char *tag, const IntArrayRef *ref, bool allow_zero = false) {
-  InspectDimRank(sp, tag, ref == nullptr ? size_t{0} : ref->size, allow_zero);
-}
-
-inline void InspectAxis(Inspector &sp, const char *tag, int axis, size_t rank) {
-  if (rank == 0) {
-    sp.Error("DimAxis") << tag << " rank is 0.\n";
-    return;
-  }
-  int a = axis >= 0 ? axis : axis + static_cast<int>(rank);
-  if (a < 0 || static_cast<size_t>(a) >= rank) {
-    sp.Error("DimAxis") << tag << " axis " << axis << " out of range for rank " << rank << ".\n";
-  }
-}
-
-inline int64_t InspectFoldIndex(int64_t v, int64_t dim_size) { return v >= 0 ? v : v + dim_size; }
-
-inline void InspectSliceIndex(Inspector &sp, const char *tag, const char *name, int64_t raw, int64_t dim_size,
-                              bool clamp_high) {
-  if (dim_size < 0) {
-    return;
-  }
-  int64_t v = InspectFoldIndex(raw, dim_size);
-  if (v < 0 || (!clamp_high && v > dim_size)) {
-    sp.Error("DimValue") << tag << " " << name << " " << raw << " out of range for dim size " << dim_size << ".\n";
-  }
-}
 
 #define K_FLAG_BEGIN ((uint32_t)KernelFlag::kSpeculate)
 #define K_FLAG_SIMT (K_FLAG_BEGIN << 1)

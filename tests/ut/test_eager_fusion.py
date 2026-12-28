@@ -325,6 +325,18 @@ def test_eager_post_fusion_shared_load(mode):
     assert t.run_check()
 
 
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
+def test_eager_post_fusion_reshape_reduce_axis(mode):
+    """A sliced input cannot be flattened by changing the consumer's reduction domain."""
+    t = Tester(mode)
+    data = (np.arange(32 * 10 * 8, dtype=np.float32).reshape(32, 10, 8) % 17 - 8) / 16
+    sliced = t.view_load([32, 8, 8], [80, 8, 1], data, 8)
+    flat = t.reshape(t.add(sliced, 1.0), [2048])
+    t.store_expect(t.sum(flat, [0], False), np.asarray((data[:, 1:9, :] + 1).sum()), eps=0)
+    assert t.run_check()
+
+
 @arg_mark(plat_marks=['platform_ascend910b', 'platform_gpu'],
           level_mark='level0', card_mark='onecard', essential_mark='essential')
 def test_eager_reduce_multi_user():

@@ -1906,6 +1906,8 @@ class EagerArea {
   }
 
   bool UnifyAffine(ReshapeOp *reshape, bool forward) {
+    // Affine unification changes dimensions, but does not remap reduction axes.
+    if (pattern_ & kPatReduce) return false;
     const DimArray &dst_dims = forward ? reshape->lhs_->nd_.dims() : reshape->nd_.dims();
     ReshapeOp::ChangeRange range;
     while (reshape->VisitChangeRange(range)) {

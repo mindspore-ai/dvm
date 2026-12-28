@@ -2507,6 +2507,8 @@ extern "C" __global__ __aicore__ void dvm_mix_aiv(uint64_t ffts_addr, uint64_t e
   uint64_t blockidx = get_subblockdim() * block_idx + get_subblockid();
   uint64_t blocknum = get_subblockdim() * block_num;
   uint64_t ktype = entry & V_ENTRY_MASK_TYPE;
+  // Check the outer entry before a parallel launch replaces it with a subprogram.
+  const bool direct = ktype == V_ENTRY_TYPE_V && (entry & V_ENTRY_V_FLAG_DIRECT) && !(entry & V_ENTRY_FLAG_EXTERN_CODE);
   if (ktype == V_ENTRY_TYPE_P) {
     uint64_t lookup_offset = (entry >> V_ENTRY_P_AIV_LKUP_OFFSET) & V_ENTRY_P_LKUP_MASK;
     uint8_t prog_offset = *(body_addr + lookup_offset + blockidx);
@@ -2525,8 +2527,10 @@ extern "C" __global__ __aicore__ void dvm_mix_aiv(uint64_t ffts_addr, uint64_t e
   uint64_t tile = 0;
   uint64_t code_size = vGetBitRange(entry, V_ENTRY_CODE_SIZE_OFFSET, V_ENTRY_CODE_SIZE_BITS);
   if (ktype == V_ENTRY_TYPE_V) {
-    copy_gm_to_ubuf_align_v2((__ubuf__ uint8_t *)PC_BASE, (__gm__ uint8_t *)body_addr, 0, 1,
-                             code_size * sizeof(uint64_t), 0, 0, false, 0, 0, 0);
+    if (!direct) {
+      copy_gm_to_ubuf_align_v2((__ubuf__ uint8_t *)PC_BASE, (__gm__ uint8_t *)body_addr, 0, 1,
+                               code_size * sizeof(uint64_t), 0, 0, false, 0, 0, 0);
+    }
     uint64_t count = vGetBitRange(entry, V_ENTRY_V_TILE_BODY_OFFSET, V_ENTRY_V_TILE_BODY_BITS);
     tile = (blockidx * count) << V_TILE_CUR_IDX_OFFSET;
     if (blockidx == blocknum - 1) {
@@ -2567,7 +2571,7 @@ TILE_LOOP:
     }
     uint64_t back_wait_mask = IsBeginTile(tile) ? 0 : (1ul << V_HEAD_BACK_WAIT_OFFSET);
     uint64_t back_set_mask = IsEndTile(tile) ? 0 : (1ul << V_HEAD_BACK_SET_OFFSET);
-    bcodeptr_t pc = reinterpret_cast<bcodeptr_t >(VA_BCODE_BASE_UB);
+    bcodeptr_t pc = direct ? reinterpret_cast<bcodeptr_t>(body_addr) : reinterpret_cast<bcodeptr_t>(VA_BCODE_BASE_UB);
     uint64_t next_head = *pc;
     while (next_head != 0) {
       const uint64_t head = next_head;

@@ -1308,6 +1308,23 @@ void VectorKernel::BuildDomain() {
   visit_ = nullptr;
 }
 
+bool VectorKernel::CanReadCodeDirectly() const {
+  // For short pointwise programs, staging the code in UB can cost more than fetching it from the
+  // launch parameters. Longer programs and repeated interpretation amortize the copy.
+  constexpr uint64_t kMaxCodeBytes = 96;
+  constexpr int64_t kMaxTilesPerBlock = 8;
+  if (g_system.Arch() != kAiCore_C310 || code_.data_size_ > Code::HeadSize() + kMaxCodeBytes ||
+      tile_num_ > kMaxTilesPerBlock * code_.block_dim_ || shard_ || comm_op_) {
+    return false;
+  }
+  // Launch parameters are shared. Only allow instructions that never modify their operands in
+  // the bytecode. In particular ElementAny and conditional stores need a private copy per block.
+  return std::all_of(objects_.begin(), objects_.end(), [](const NDObject *op) {
+    auto type = op->GetObjectType();
+    return type == kLoad || type == kStore || type == kUnary || type == kBinary || type == kBinaryS || type == kCast;
+  });
+}
+
 void VectorKernel::PrepareTiling() {
   tile_num_ = 1;
   auto &nd = dom_->nd_;

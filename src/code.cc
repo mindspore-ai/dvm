@@ -1455,6 +1455,9 @@ class DisAssembler {
     auto tile_body = vGetBitRange(entry, V_ENTRY_V_TILE_BODY_OFFSET, V_ENTRY_V_TILE_BODY_BITS);
     auto tile_tail = vGetBitRange(entry, V_ENTRY_V_TILE_TAIL_OFFSET, V_ENTRY_V_TILE_TAIL_BITS);
     oss << indent << "aiv(body_tile=" << tile_body << ", tail_tile_diff=" << tile_tail;
+    if (entry & V_ENTRY_V_FLAG_DIRECT) {
+      oss << ", direct_code=1";
+    }
     oss << ") {" << std::endl;
     DasVecBody(bcode, bcode_size, indent + "  ");
     oss << indent << "}";

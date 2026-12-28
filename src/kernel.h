@@ -120,6 +120,7 @@ class VectorKernel : public VKernel {
   void BuildDomain();
   void PrepareTiling();
   void RequireSimt() { flags_ |= K_FLAG_SIMT; }
+  bool CanReadCodeDirectly() const;
 
   uint8_t *DoCodeGen(uint64_t core_limit, uint8_t *code_ptr, uint64_t code_reserve);
   uint64_t DoCodeGenInner(uint64_t core_limit) {
@@ -133,7 +134,7 @@ class VectorKernel : public VKernel {
       return visit->ws_size_;
     }
     code_.block_dim_ = CompactBlockDim(core_limit);
-    code_.UpdateV(tile_num_, flags_ & K_FLAG_SIMT);
+    code_.UpdateV(tile_num_, flags_ & K_FLAG_SIMT, CanReadCodeDirectly());
     return 0;
   }
   uint64_t DoCodeGen(uint64_t core_limit) {
@@ -158,7 +159,7 @@ class VectorKernel : public VKernel {
       return visit->ws_size_;
     }
     code_.block_dim_ = CompactBlockDim(core_limit);
-    code_.UpdateV(tile_num_, flags_ & K_FLAG_SIMT);
+    code_.UpdateV(tile_num_, flags_ & K_FLAG_SIMT, CanReadCodeDirectly());
     return 0;
   }
 

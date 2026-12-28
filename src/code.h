@@ -148,9 +148,10 @@ class Code : public CodeWrap {
     head[1] = entry;
   }
 
-  void UpdateV(uint64_t tile_num, bool simt) {
+  void UpdateV(uint64_t tile_num, bool simt, bool direct) {
     target_ = simt ? kTargetSimtVec : kTargetVec;
-    UpdateHead(GenEntryV(tile_num, block_dim_, data_size_ - HeadSize()));
+    auto entry = GenEntryV(tile_num, block_dim_, data_size_ - HeadSize());
+    UpdateHead(direct ? entry | V_ENTRY_V_FLAG_DIRECT : entry);
   }
 
   void UpdateVE(const RedVisitCoder *visit) {

@@ -14,6 +14,9 @@
 # ============================================================================
 
 import numpy as np
+import pytest
+
+import dvm
 from dvm.tester import Tester
 from tests.mark_utils import arg_mark
 
@@ -162,3 +165,57 @@ def test_zero_shape_dyn_shape():
     t.run()
     assert(t.check(out, (0.01 + 0.1) * 40))
     assert(out.shape() == (10, 1, 20))
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.skipif(dvm.Device.arch() != "AscendC310", reason="Direct parameter reads require C310")
+@pytest.mark.parametrize("tiles, extra_op, direct", [
+    (1, False, True), (8, False, True), (9, False, False), (1, True, False),
+])
+def test_direct_vector_code(tiles, extra_op, direct):
+    """Cross the code size and reuse limits independently, including a partial last tile."""
+    t = Tester("vector")
+    count = dvm.Device.core_num() * tiles
+    x = np.arange(count * 128 - 5, dtype=np.float32)
+    y = np.full_like(x, -17)
+    # Two loads, an add, a store and the terminator occupy 96 bytes. Abs adds 16 bytes.
+    out = t.add(t.load(x), t.load(y))
+    if extra_op:
+        out = t.abs(out)
+    t.store_expect(out, np.abs(x + y) if extra_op else x + y)
+    t.tile(0, 0, count)
+    assert t.run_check()
+    assert f"body_tile={tiles}," in t.das()
+    assert ("direct_code=1" in t.das()) == direct
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.skipif(dvm.Device.arch() != "AscendC310", reason="Direct parameter reads require C310")
+@pytest.mark.parametrize("last", [0, 1])
+def test_element_any_private_code(last):
+    """ElementAny writes a per-block condition for the following store."""
+    t = Tester("vector")
+    x = np.zeros(65536, dtype=np.float32)
+    x[-1] = last
+    out = t.store(t.element_any(t.load(x)))
+    t.clear_store_memory(out)
+    t.run()
+    assert "direct_code=1" not in t.das()
+    assert t.output(out)[0] == last
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.skipif(dvm.Device.arch() != "AscendC310", reason="Direct parameter reads require C310")
+@pytest.mark.parametrize("extra_op", [False, True])
+def test_direct_vector_chain(extra_op):
+    """The scalar/unary chain grows from 88 to 104 bytes, crossing the 96-byte limit."""
+    t = Tester("eager:unify_ws")
+    x = np.arange(49152, dtype=np.float32) - 1024
+    out = t.abs(t.add(t.load(x), 0.5))
+    expected = np.abs(x + 0.5)
+    if extra_op:
+        out = t.mul(out, 2.0)
+        expected *= 2
+    t.store_expect(out, expected)
+    assert t.run_check()
+    assert ("direct_code=1" in t.das()) == (not extra_op)

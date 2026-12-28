@@ -2478,7 +2478,7 @@ struct vVisitMix {
 //  cube_mix(1) << 3 | type(3)
 // data:
 //  cube: reserved(32) << 32 | common(32)
-//  vector: tile_body(24) << 40 | tail_tail(12) << 28 | reserved(8) << 20 | common(20)
+//  vector: tile_body(24) << 40 | tile_tail(12) << 28 | reserved(7) << 21 | direct(1) << 20 | common(20)
 //  vectorEx: visit_offset_8B(16) << 48 | visit_id(16) << 32 | common(32)
 //  parallel: aiv_lookup(16) << 48 | aic_lookup(16) << 32 | common(32)
 
@@ -2493,6 +2493,7 @@ struct vVisitMix {
 #define V_ENTRY_CODE_SIZE_OFFSET 8
 #define V_ENTRY_CODE_SIZE_BITS 12
 
+#define V_ENTRY_V_FLAG_DIRECT (1ul << 20)
 #define V_ENTRY_V_TILE_TAIL_OFFSET 28
 #define V_ENTRY_V_TILE_TAIL_BITS 12
 #define V_ENTRY_V_TILE_BODY_OFFSET 40

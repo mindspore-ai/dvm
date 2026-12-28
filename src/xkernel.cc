@@ -2494,6 +2494,13 @@ class ReduceAffiner {
 bool _SplitKernel::SpecFuse(EagerArea *area, std::vector<NDObject *> &stack) {
   if (area->spec_.op->obj_id_ == ObjectType::kReshape) {
     auto reshape = static_cast<ReshapeOp *>(area->spec_.op);
+    // Split may replace an input with an exchange load after Normalize.
+    // Follow the current input chain before UnifyAffine mutates its dimensions.
+    if (reshape->lhs_->SharedNdd()) {
+      auto source = reshape->lhs_->lhs_;
+      while (source->SharedNdd()) source = source->lhs_;
+      reshape->lhs_->nd_.data = source->nd_.data;
+    }
     auto spec = areas_[GetArea(reshape)].second;
     if (spec->UnifyAffine(reshape, false) || area->UnifyAffine(reshape, true)) {
       area->DoFuse(spec, areas_);

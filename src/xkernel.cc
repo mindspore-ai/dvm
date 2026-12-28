@@ -1817,7 +1817,9 @@ class EagerArea {
   }
 
   bool ReduceSpec(EagerArea *a, NDObject *op, _SplitKernel *k) {
-    if (!_SpecCheck(a, op, k)) return false;
+    // Expanding the first reduction's dropped axes would change the axes
+    // of a second reduction in the consumer area.
+    if ((pattern_ & kPatReduce) || !_SpecCheck(a, op, k)) return false;
     auto dims = static_cast<ReduceOp *>(op)->DimRef();
     int64_t in_size = op->lhs_->shape_ref_->size;
     int64_t red_dim_size = -1;

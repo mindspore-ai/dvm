@@ -297,6 +297,19 @@ def test_eager_post_fusion_saved_consumer(mode, producer):
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 @pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
+def test_eager_post_fusion_second_reduce(mode):
+    """The second sum uses the rank after the first sum drops its axis."""
+    t = Tester(mode)
+    data = (np.arange(32 * 16 * 8, dtype=np.float32).reshape(32, 16, 8) % 19 - 9) / 16
+    scaled = t.mul(t.sum(t.abs(t.load(data)), [2], False), 0.5)
+    expected = np.abs(data).sum(axis=2) * 0.5
+    t.store_expect(t.sum(scaled, [1], False), expected.sum(axis=1), eps=0)
+    t.store_expect(scaled, expected, eps=0)
+    assert t.run_check()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
 def test_eager_post_fusion_shared_load(mode):
     """A sibling sum reads the same input while the first sum awaits fusion."""
     t = Tester(mode)

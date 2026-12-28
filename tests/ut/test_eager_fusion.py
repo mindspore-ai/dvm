@@ -275,6 +275,26 @@ def test_eager_reduce_no_keepdims_store(mode, shape, axes):
     assert t.output(out).shape == expect.shape
 
 
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
+@pytest.mark.parametrize('producer', ['reduce', 'reshape'])
+def test_eager_post_fusion_saved_consumer(mode, producer):
+    """A store splits the first consumer before a later output reuses it."""
+    t = Tester(mode)
+    data = (np.arange(32 * 16 * 8, dtype=np.float32).reshape(32, 16, 8) % 19 - 9) / 16
+    x = t.load(data)
+    if producer == 'reduce':
+        value = t.sum(t.abs(x), [2], False)
+        expected = np.abs(data).sum(axis=2)
+    else:
+        value = t.reshape(t.add(x, 1.0), [32, 128])
+        expected = (data + 1).reshape(32, 128)
+    scaled = t.mul(value, 0.5)
+    t.store_expect(scaled, expected * 0.5, eps=0)
+    t.store_expect(t.add(scaled, 1.0), expected * 0.5 + 1, eps=0)
+    assert t.run_check()
+
+
 @arg_mark(plat_marks=['platform_ascend910b', 'platform_gpu'],
           level_mark='level0', card_mark='onecard', essential_mark='essential')
 def test_eager_reduce_multi_user():

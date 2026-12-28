@@ -1760,6 +1760,10 @@ class EagerArea {
     if ((pattern_ & kPatCubeVec) && a->pattern_) {
       return false;
     }
+    // A merged area can own only one pending post-fusion candidate.
+    if (a->spec_.Exist() && (spec_.Exist() || (pattern_ & (kPatReduce | kPatReshape)))) {
+      return false;
+    }
     const auto &dom_nd = dom_->nd_;
     const auto &op_nd = a->dom_->nd_;
     if (dom_nd.size() != op_nd.size()) {
@@ -1777,6 +1781,9 @@ class EagerArea {
   }
 
   void DoFuse(EagerArea *a, std::vector<std::pair<EagerArea *, EagerArea *>> &areas) {
+    // A store can split a consumer before the rest of the chain is appended.
+    // Keep its deferred producer reachable when merging that consumer.
+    if (a->spec_.Exist()) spec_ = a->spec_;
     pattern_ |= a->pattern_;
     fused_.push_back(a);
     areas[a->area_id_].second = this;
@@ -2013,7 +2020,7 @@ class EagerArea {
     void SetRedTile(int64_t tile) { red_tile = tile; }
     int64_t GetRedTile() const { return red_tile; }
     NDObject *op;
-    int64_t red_tile;
+    int64_t red_tile{0};
   };
   Spec spec_;
 };
@@ -2212,15 +2219,8 @@ void _SplitKernel::Split(NDObject *root, NDObject *dom, uint64_t pattern) {
     if (max_submit_id >= 0 && max_submit_id < kAidEnd) {
       auto a = areas_[max_submit_id].second;
       if (area->FuseCheck(a, exchange_cache_) && !a->dom_->IsCube()) {
-        area->fused_.push_back(a);
-        areas_[a->area_id_].second = area;
+        area->DoFuse(a, areas_);
         area->area_id_ = a->area_id_;
-        if (!a->fused_.empty()) {
-          for (auto x : a->fused_) {
-            area->fused_.push_back(x);
-            areas_[x->area_id_].second = area;
-          }
-        }
         kernel_used_--;
       }
     }

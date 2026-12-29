@@ -2525,12 +2525,19 @@ bool _SplitKernel::SpecFuse(EagerArea *area, std::vector<NDObject *> &stack) {
     SetArea(op, -1);
   };
   auto spec = areas_[GetArea(area->spec_.op)].second;
-  spec->Build(stack, build_op);
+  // An exchange can be added after ReduceSpec, when a sibling uses the
+  // producer. Moving it into the consumer could put a read before its store.
+  bool shared = false;
+  spec->Build(stack, [&](NDObject *op) {
+    auto store = GetStore(op);
+    if (!op->IsLoad() && store && GetRecentLoad(store)) shared = true;
+    build_op(op);
+  });
   size_t spec_ops_size = temp_vec_.size();
   area->Build(stack, build_op);
   auto red = static_cast<ReduceOp *>(area->spec_.op);
   red->UnsetCum();
-  bool success = area->spec_.GetRedTile() < VectorKernel::PreTileSizeLimit(temp_vec_);
+  bool success = !shared && area->spec_.GetRedTile() < VectorKernel::PreTileSizeLimit(temp_vec_);
   if (success) {
     if (!red->KeepDims()) {
       ReduceAffiner aff(red);

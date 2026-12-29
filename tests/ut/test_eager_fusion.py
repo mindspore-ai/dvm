@@ -61,6 +61,22 @@ def test_eager_sibling_reductions_before_stores(mode, rows, second_axis):
     assert t.run_check()
 
 
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws', 'split:unify_ws', 'split:dyn,unify_ws'])
+def test_sibling_reduction_reuses_intermediate(mode):
+    """The second branch reads an intermediate after the first output is stored."""
+    t = Tester(mode)
+    data = (np.arange(128 * 128, dtype=np.float32).reshape(128, 128) % 13 - 6) / 16
+    x = t.load(data)
+    squared = t.mul(x, x)
+    expected = data * data
+    first = t.mul(t.sum(squared, [1], False), 0.5)
+    t.store_expect(first, expected.sum(axis=1) * 0.5, eps=0)
+    second = t.mul(t.sum(squared, [0], False), 0.25)
+    t.store_expect(second, expected.sum(axis=0) * 0.25, eps=0)
+    assert t.run_check()
+
+
 @arg_mark(plat_marks=['platform_gpu'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 @pytest.mark.parametrize("mode", ["eager", "eager:lazy,unify_ws"])
 @pytest.mark.parametrize("reductions", [1, 2])

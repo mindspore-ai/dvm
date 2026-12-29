@@ -1580,6 +1580,8 @@ class EagerVector : public VectorKernel {
     static_ops_.reserve(16);
   }
 
+  ~EagerVector() override { delete sch_gen_; }
+
   void Append(NDObject *obj) override {
     obj->index_ = objects_.size();
     objects_.push_back(obj);

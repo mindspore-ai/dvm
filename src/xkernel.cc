@@ -1830,6 +1830,13 @@ class EagerArea {
           red_size *= nd[i];
         }
         if (static_cast<uint64_t>(red_size) < g_system.LocalMemSize() / (sizeof(float) * 4)) {
+          // SpecFuse remaps the producer using one reduction's axes. A sibling
+          // reduction in the same area still needs its own layout and output.
+          if (!a->fused_.empty() && !a->ForEachOpCheck([op](NDObject *node) {
+                return node == op || node->obj_id_ != ObjectType::kReduce;
+              })) {
+            return false;
+          }
           spec_.op = op;
           spec_.SetRedTile(red_size);
           return true;

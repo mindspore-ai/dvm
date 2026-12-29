@@ -42,6 +42,25 @@ def test_eager_split_end(mode):
         t.reset()
 
 
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws', 'eager:lazy', 'eager:lazy,unify_ws'])
+@pytest.mark.parametrize('rows, second_axis', [(64, 0), (128, 0), (128, 1)])
+def test_eager_sibling_reductions_before_stores(mode, rows, second_axis):
+    """Both reductions share an area before either scaled output is stored."""
+    t = Tester(mode)
+    data = (np.arange(rows * 128, dtype=np.float32).reshape(rows, 128) % 13 - 6) / 16
+    x = t.load(data)
+    first = t.mul(t.sum(x, [1], False), 0.5)
+    second = t.mul(t.sum(x, [second_axis], False), 0.25)
+    expected_first = data.sum(axis=1) * 0.5
+    expected_second = data.sum(axis=second_axis) * 0.25
+    t.store_expect(first, expected_first, eps=0)
+    t.store_expect(second, expected_second, eps=0)
+    if rows == 128:
+        t.store_expect(t.add(first, second), expected_first + expected_second, eps=0)
+    assert t.run_check()
+
+
 @arg_mark(plat_marks=['platform_gpu'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 @pytest.mark.parametrize("mode", ["eager", "eager:lazy,unify_ws"])
 @pytest.mark.parametrize("reductions", [1, 2])

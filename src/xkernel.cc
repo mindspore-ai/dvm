@@ -2286,6 +2286,16 @@ void _SplitKernel::Append(NDObject *obj) {
     if (obj->obj_id_ == ObjectType::kReduce) {
       Split(obj, obj->lhs_, EagerArea::kPatReduce);
     } else if (obj->obj_id_ == ObjectType::kReshape) {
+      if (obj->lhs_->IsCube()) {
+        // The cube already writes a contiguous result. Read it in the reshaped
+        // layout so the consumer is a vector area, not a second cube launch.
+        auto load = new NDLoad(nullptr, obj->shape_ref_, obj->type_id_);
+        InitObjInfo(load);
+        SetStore(load, GetStore(obj->lhs_));
+        load->Normalize(objects_);
+        objects_.push_back(load);
+        obj->lhs_ = load;
+      }
       Split(obj, obj->lhs_, EagerArea::kPatReshape);
     }
   }

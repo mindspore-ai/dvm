@@ -974,6 +974,35 @@ def test_eager_cv_with_view_load():
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 @pytest.mark.mix
+@pytest.mark.parametrize("mode", ["eager", "eager:unify_ws", "eager:lazy", "eager:lazy,unify_ws"])
+@pytest.mark.parametrize("outputs", ["reduction", "product", "both"])
+def test_eager_matmul_reshape_exchange(mode, outputs):
+    """A reshape separated from its matrix product must not emit the cube a second time."""
+    t = Tester(mode)
+    data = (np.arange(128 * 32).reshape(128, 32) % 7 - 3).astype(np.float16)
+    eye = np.eye(32, dtype=np.float16)
+    mm = t.matmul(t.load(data), t.load(eye), False, False)
+    shape = [8, 16, 32]
+    stride = [512, 32, 1]
+    view = t.as_strided(mm, shape, stride, 0)
+    scaled = t.mul(view, 0.5)
+    if outputs == "reduction":
+        # The reshaped branch has no output. An independent reduction still runs.
+        values = data.reshape(shape).astype(np.float32)
+        t.store_expect(t.sum(t.load(values), [1], False), values.sum(axis=1))
+    else:
+        other = t.as_strided(mm, shape, stride, 0)
+        product = t.mul(scaled, other)
+        expected = data.reshape(shape)
+        if outputs == "both":
+            t.store_expect(scaled, expected * 0.5)
+        t.store_expect(product, expected * expected * 0.5)
+    assert t.run_check()
+    assert t.dump().count("= MatMul<") == 1
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.mix
 @pytest.mark.parametrize('mode', ["eager", "eager:lazy", "eager:lazy,unify_ws"])
 def test_eager_cv_multi_user(mode):
     t = Tester(mode)

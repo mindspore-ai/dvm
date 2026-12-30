@@ -17,6 +17,7 @@
 #ifndef _DVM_KERNEL_H_
 #define _DVM_KERNEL_H_
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -93,6 +94,9 @@ class VKernel {
   Code code_;
 
  protected:
+  friend class Kernel;
+  // Gather nodes borrow these handles. They do not emit instructions.
+  std::vector<std::unique_ptr<NDObject>> global_accesses_;
   KernelType ktype_;
   uint32_t flags_;
   union {

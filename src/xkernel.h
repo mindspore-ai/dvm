@@ -399,6 +399,7 @@ class VKernelE : public _SplitKernel {
       op->~NDObject();
       NDObject::mem_pool_.Put(op);
     }
+    global_accesses_.clear();
     Reset();
   }
 };

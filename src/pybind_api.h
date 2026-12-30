@@ -112,8 +112,6 @@ class RtKernelPy : public KernelPy {
   std::vector<IntArrayRef *> shape_;
   std::vector<LoadInfo> loads_;
   std::vector<StoreInfo> stores_;
-  std::vector<std::vector<float>> f32s_;      // store f32 converted from bf16
-  std::vector<std::vector<uint16_t>> bf16s_;  // store bf16 converted from f32
 
   void *workspace_{nullptr};
   ProfileMgr *profile_mgr_{nullptr};

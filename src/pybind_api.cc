@@ -77,16 +77,27 @@ namespace dvm {
 namespace {
 const size_t TEST_NUM = 10;
 
-inline void F32ToBF16(float *input, uint16_t *output, uint32_t size) {
+inline void F32ToBF16(float *input, uint16_t *output, size_t size) {
   while (size-- != 0) {
     *output++ = BFloat16(*input++).int_value();
   }
 }
 
-inline void BF16ToF32(uint16_t *input, float *output, uint32_t size) {
+inline void BF16ToF32(uint16_t *input, float *output, size_t size) {
   while (size-- != 0) {
     *output++ = static_cast<float>(BFloat16(*input++));
   }
+}
+
+// The conversion loops traverse physical storage. Keep dense C/F layouts and
+// materialize sliced views before reading a linear range of elements.
+inline py::array DenseArray(py::object input) {
+  auto array = py::array(input);
+  if (!(array.flags() & (py::array::c_style | py::array::f_style))) {
+    array = py::array::ensure(array, py::array::c_style);
+    EXCEPTION_IF(!array, "Failed to make BF16 conversion input contiguous");
+  }
+  return array;
 }
 
 std::string GetBufferFormat(const DataType type) {
@@ -582,30 +593,23 @@ py::object RtKernelPy::AllGatherV2(py::object input) {
 }
 
 py::object RtKernelPy::ConvertToBF16(py::object input) {
-  auto array = py::array(input);
+  auto array = DenseArray(input);
   py::buffer_info buf = array.request();
   ASSERT(buf.itemsize == 4);  // input should be array of f32
-  size_t size = buf.size;
-  std::vector<uint16_t> bf16(size);
-  F32ToBF16(reinterpret_cast<float *>(buf.ptr), bf16.data(), size);
   std::for_each(buf.strides.begin(), buf.strides.end(), [](ssize_t &stride) { stride /= 2; });
-  py::buffer_info new_buf(bf16.data(), 2, py::format_descriptor<uint16_t>::format(), buf.ndim, buf.shape, buf.strides);
-  bf16s_.push_back(std::move(bf16));
-  return py::array(new_buf);
+  py::array_t<uint16_t> result(buf.shape, buf.strides);
+  F32ToBF16(static_cast<float *>(buf.ptr), result.mutable_data(), buf.size);
+  return result;
 }
 
 py::object RtKernelPy::ConvertFromBF16(py::object input) {
-  auto array = py::array(input);
+  auto array = DenseArray(input);
   py::buffer_info buf = array.request();
   ASSERT(buf.itemsize == 2);  // input should be array of bf16
-  size_t size = buf.size;
-  std::vector<float> float_data(size);
-  BF16ToF32(reinterpret_cast<uint16_t *>(buf.ptr), float_data.data(), size);
   std::for_each(buf.strides.begin(), buf.strides.end(), [](ssize_t &stride) { stride *= 2; });
-  py::buffer_info new_buf(float_data.data(), 4, py::format_descriptor<float>::format(), buf.ndim, buf.shape,
-                          buf.strides);
-  f32s_.push_back(std::move(float_data));
-  return py::array(new_buf);
+  py::array_t<float> result(buf.shape, buf.strides);
+  BF16ToF32(static_cast<uint16_t *>(buf.ptr), result.mutable_data(), buf.size);
+  return result;
 }
 
 void RtKernelPy::CodeGen(py::object pass_names) {

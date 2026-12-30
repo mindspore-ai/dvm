@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <sstream>
 #include <fstream>
+#include <memory>
 #include "runtime.h"
 #include "system.h"
 #include "code.h"
@@ -825,11 +826,14 @@ void System::RegCustom(const std::string &nspace, const std::string &bin_path) {
   EXCEPTION_IF(!fin.is_open(), "RegCustomBin: open bin file failed");
   const size_t bin_size = static_cast<size_t>(fin.tellg());
   fin.seekg(0, std::ios::beg);
-  void *bin_data = std::malloc(bin_size);
-  EXCEPTION_IF(bin_data == nullptr, "RegCustomBin: allocate bin buffer failed");
-  fin.read(static_cast<char *>(bin_data), bin_size);
+  std::unique_ptr<void, decltype(&std::free)> binary(std::malloc(bin_size), &std::free);
+  EXCEPTION_IF(binary == nullptr, "RegCustomBin: allocate bin buffer failed");
+  fin.read(static_cast<char *>(binary.get()), bin_size);
   fin.close();
-  bins_.push_back(bin_data);
+  // Ensure that retaining the backing storage cannot allocate after a successful load.
+  if (bins_.size() == bins_.capacity()) {
+    bins_.reserve(bins_.size() * 2 + 1);
+  }
 
   aclrtBinaryLoadOption opt_data[2];
   opt_data[0].type = ACL_RT_BINARY_LOAD_OPT_MAGIC;
@@ -840,8 +844,11 @@ void System::RegCustom(const std::string &nspace, const std::string &bin_path) {
   bin_opt.numOpt = 2;
   bin_opt.options = opt_data;
   aclrtBinHandle bin_handle;
-  auto err = aclrtBinaryLoadFromData(bin_data, bin_size, &bin_opt, &bin_handle);
+  auto err = aclrtBinaryLoadFromData(binary.get(), bin_size, &bin_opt, &bin_handle);
   EXCEPTION_IF(err != ACL_SUCCESS, "RegisterCustom: aclrtBinaryLoadFromData failed");
+  auto bin_data = binary.get();
+  bins_.push_back(bin_data);
+  (void)binary.release();
   void *func_handle = nullptr;
   const std::string func_name = "dvm_custom_" + nspace;
   err = aclrtBinaryGetFunction(bin_handle, func_name.c_str(), &func_handle);

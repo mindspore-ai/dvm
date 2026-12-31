@@ -595,9 +595,6 @@ __aicore_inline__ void CutMKN(__gm__ vCubeOp *__restrict__ op, uint64_t blockidx
       mat.flags ^= V_PINGPONG_FLAG_STORE;
       mat.StoreC((__gm__ T *)mat.gm_c + mat.m0 * mat.n0 * pingpong_offset, l0c, unit_flag, type, m_actual, n_actual,
                  mat.n0, src_stride);
-    } else if (mat.flags & V_CUBE_FLAG_OUT_FP32) {
-      mat.StoreC((__gm__ float *)mat.gm_c + mat.GmOffset(cidx, midx, nidx), l0c, unit_flag, GetQuantMode<float>(),
-                 m_actual, n_actual, mat.n_real, src_stride);
     } else if (mat.flags & V_CUBE_FLAG_STORE_UB) {
       uint64_t subtile0, subtile1, dst;
       vCubeOp::UbInfoDecode(mat.ub_c, dst, subtile0, subtile1);
@@ -613,6 +610,9 @@ __aicore_inline__ void CutMKN(__gm__ vCubeOp *__restrict__ op, uint64_t blockidx
         }
         set_intra_block(PIPE_FIX, V_INTRA_UB_MIX_FORWARD_ID + i * V_INTRA_BLOCK_AIV_OFFSET);
       }
+    } else if (mat.flags & V_CUBE_FLAG_OUT_FP32) {
+      mat.StoreC((__gm__ float *)mat.gm_c + mat.GmOffset(cidx, midx, nidx), l0c, unit_flag, GetQuantMode<float>(),
+                 m_actual, n_actual, mat.n_real, src_stride);
     } else {
       mat.StoreC((__gm__ T *)mat.gm_c + mat.GmOffset(cidx, midx, nidx), l0c, unit_flag, type, m_actual, n_actual,
                  mat.n_real, src_stride);

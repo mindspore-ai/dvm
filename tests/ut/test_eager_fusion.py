@@ -1181,3 +1181,42 @@ def test_eager_trans_fractal_fallback():
     x1 = t.mul(x0, 0.7)
     t.view_store_expect(x1, [10, 1], a[:, ::STEP] * 0.7)
     assert (t.run_check())
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.skipif(dvm.Device.arch() != 'AscendC310', reason="c310 support L0C->UB")
+@pytest.mark.mix
+@pytest.mark.parametrize('mode', ["eager", "eager:lazy,unify_ws"])
+@pytest.mark.parametrize('stride', [1, 2])
+def test_eager_cv_conv1x1_hf32_store_ub(mode, stride):
+    '''1x1 Conv HF32 (s=1 and strided s=2) post-fusion via Eager L0C->UB.'''
+    np.random.seed(42)
+    Tester.set_hf32(True)
+    t = Tester(mode)
+    n, cin, cout = 2, 64, 128
+    h, w = (16, 20) if stride == 1 else (33, 41)
+    ho, wo = (h + stride - 1) // stride, (w + stride - 1) // stride
+    w_np = np.random.normal(0.0, 0.1, [1, cout, cin]).astype(np.float32)
+    x_np = np.random.normal(0.0, 0.1, [n, cin, h, w]).astype(np.float32)
+    scale_np = np.random.normal(1.0, 0.1, [1, cout, 1]).astype(np.float32)
+    bias_np = np.random.normal(0.0, 0.1, [1, cout, 1]).astype(np.float32)
+    res_np = np.random.normal(0.0, 0.1, [n, cout, ho * wo]).astype(np.float32)
+
+    w_op = t.load(w_np)
+    if stride == 1:
+        x_op = t.load(x_np.reshape(n, cin, ho * wo))
+    else:
+        xv = t.view_load([n, cin, ho, wo], [cin * h * w, h * w, stride * w, stride], x_np)
+        x_op = t.reshape(xv, [n, cin, ho * wo])
+    mm = t.matmul(w_op, x_op, False, False)
+    y = t.add(t.mul(mm, t.load(scale_np)), t.load(bias_np))
+    y = t.maximum(t.add(y, t.load(res_np)), 0.0)
+
+    x_sub = x_np[:, :, ::stride, ::stride].reshape(n, cin, ho * wo)
+    expect = np.maximum(np.matmul(w_np, x_sub) * scale_np + bias_np + res_np, 0.0)
+    st = t.store_expect(y, expect, 2e-3)
+    t.set_store_inplace(st)
+    assert t.run_check()
+    das = t.das()
+    assert "CopyCubeTile" in das and "hf32" in das
+    Tester.set_hf32(False)

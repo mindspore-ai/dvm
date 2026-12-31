@@ -120,6 +120,16 @@ class CubeOp : public NDObject {
   bool trans_a_{false};
   bool trans_b_{false};
   bool pingpong_store_{false};
+  bool store_ub_{false};
+  uint64_t L0CMax(bool store_ub) const {
+    uint64_t l0c_max = g_system.L0CSize() / sizeof(float);
+    if (store_ub && lhs_->type_id_ == kFloat32) {
+      // Keep direct-UB FP32 staging <= 64KB per AIV (128KB total) to preserve Vector UB headroom.
+      l0c_max = std::min<uint64_t>(l0c_max, 32768);
+    }
+    return l0c_max;
+  }
+  uint64_t L0CMax() const { return L0CMax(store_ub_); }
   bool atomic_add_{false};
   bool batch_fold_{false};
   bool set_real_{false};
@@ -192,6 +202,7 @@ class CubeTuner {
                          RoundUp<uint64_t>(op->k_real_, CubeOp::BLOCK_SIZE) << 2;
     if (op->lhs_->type_id_ == kFloat32) {
       key_shape |= 1ul << 3;
+      if (op->store_ub_) key_shape |= 1ul << 4;
       if (g_system.Hf32()) key_shape |= 1ul << 5;
     }
     if (op->type_id_ == dvm::kFloat32) key_shape |= 4ul;

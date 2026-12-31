@@ -77,7 +77,7 @@ class TileHelper {
   TileHelper(const CubeOp *mm, const vCubeOp *op) : mm_(mm), op_(op) {
     const uint32_t item_size = ITEM_SIZE[mm->lhs_->type_id_];
     auto bias_size = mm->bias_ ? g_system.BtSize() : 0;
-    l0c_max_ = g_system.L0CSize() / sizeof(float);
+    l0c_max_ = mm->L0CMax();
     l1_max_ = (g_system.L1Size() / 2 - bias_size) / item_size;
     core_num_ = g_system.CoreNum(CoreType::kAIC);
     const uint32_t limit = g_system.L0ABSize() / (2 * item_size * CubeOp::BLOCK_SIZE);
@@ -357,7 +357,7 @@ void CubeOp::Tile(vCubeOp *op) {
   auto axis_max = AXES_ALIGN_SIZE / ITEM_SIZE[lhs_->type_id_];
   auto pri_axis0_max = pri_axis < axis_max ? pri_axis : axis_max;
   auto axis0_max = axis < axis_max ? axis : axis_max;
-  auto l0c_num = g_system.L0CSize() / sizeof(float);
+  auto l0c_num = L0CMax();
   uint32_t pri_axis0_init = BLOCK_SIZE;
   uint32_t axis0_init = BLOCK_SIZE;
   // The maximum value can be returned by cost function.
@@ -998,7 +998,7 @@ void LazyCubeTuner::GenTile(CubeOp *op, vCubeOp *code) {
 }
 
 void LazyCubeTuner::BuildTileSpace(CubeOp *op, vCubeOp *code, std::vector<TuningInfo *> &space) {
-  auto l0c_max = g_system.L0CSize() / FP32_SIZE;
+  auto l0c_max = op->L0CMax();
   auto bias_size = op->bias_ ? g_system.BtSize() : 0;
   const uint32_t item_size = ITEM_SIZE[op->lhs_->type_id_];
   auto l1_max = (g_system.L1Size() / 2 - bias_size) / item_size;

@@ -2581,20 +2581,20 @@ enum vPwOpId : uint32_t {
   V_PW_AXPY,
   V_PW_BROADCASTS,
   V_PW_SIGMOID,
+  V_PW_SUM,
+  V_PW_ROUND_HALF,
 };
 
-__aicore_inline__ uint32_t vPwWords(uint32_t id) {
-  if (id <= V_PW_STORE_UNALIGN) return 3;
-  return 1;
-}
-
 struct vPwAccess {
+  static constexpr uint32_t kWords = 3;
   enum AccType : uint32_t {
     kAccDense = 0,
     kAccBroadcastX,
     kAccBroadcastY,
     kAccBroadcastM,
     kAccBroadcastAll,
+    kAccDenseHalf,
+    kAccDenseBool,
   };
   uint32_t slot;
   uint32_t acc_type;
@@ -2612,9 +2612,14 @@ struct vPwAccess {
     pc[0] = uint64_t(id) | uint64_t(op.slot) << 8 | uint64_t(op.acc_type) << 16;
     pc[1] = op.gm;
     pc[2] = uint64_t(op.br0) | uint64_t(op.br1) << 32;
-    return 3;
+    return kWords;
   }
 };
+
+__aicore_inline__ uint32_t vPwWords(uint32_t id) {
+  if (id <= V_PW_STORE_UNALIGN) return vPwAccess::kWords;
+  return 1;
+}
 
 struct vPwUnary {
   uint32_t in_slot;
@@ -2718,15 +2723,18 @@ struct vPwAxpy {
 };
 
 struct vPwProgram {
+  static constexpr uint32_t kRowLanes = 8, kMaxRowSize = 1024;
   enum { HEAD_SIZE = 8 };
   enum { INSN_SIZE = 63 };
   enum { DTYPE_FP32 = 0, DTYPE_FP16, DTYPE_BF16 };
+  enum { MIXED_IO = 1, ROW_SUM = 2, FP32_SUM = 4 };
   uint8_t dtype;
   uint8_t lanes;
-  uint16_t insn_num;
+  uint8_t insn_num;
+  uint8_t flags;
   uint32_t elements;
   uint64_t code[INSN_SIZE];
 };
-constexpr uint32_t kPointwiseMaxInsns = vPwProgram::INSN_SIZE / 3;
+constexpr uint32_t kPointwiseMaxInsns = vPwProgram::INSN_SIZE / vPwAccess::kWords;
 }  // namespace dvm::gpu
 #endif  // _DVM_ISA_H_

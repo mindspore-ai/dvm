@@ -981,12 +981,6 @@ py::object RtKernelPy::Clone(py::object base, py::object remap) {
       helper.ref_map_[ref] = clone;
     }
   }
-  for (size_t i = 0; i < other->loads_.size(); ++i) {
-    auto *op = other->loads_[i].op;
-    if (op && op->GetObjectType() == ObjectType::kGlobalAccess) {
-      loads_[i].op = op->CloneUpdate(helper);
-    }
-  }
   kernel_.Clone(other->kernel_, helper);
   for (size_t i = 0; i < other->loads_.size(); ++i) {
     loads_[i].op = helper.GetClone(other->loads_[i].op);

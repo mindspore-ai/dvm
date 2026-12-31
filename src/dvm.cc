@@ -1274,6 +1274,12 @@ void Kernel::Clone(const Kernel &base, CloneHelper &helper) {
   auto k = base.GetImpl();
   kernel_ = NewKernel(k->KType(), k->Flags());
   ASSERT(kernel_->KType() == k->KType() && kernel_->Flags() == k->Flags());
+  // Populate the index mapping before cloning any Gather that uses it.
+  for (const auto &access : k->global_accesses_) {
+    std::unique_ptr<NDObject> clone(access->Clone(helper));
+    auto &owned = kernel_->global_accesses_.emplace_back(std::move(clone));
+    helper.SetClone(access.get(), owned.get());
+  }
   kernel_->Clone(k, helper);
 }
 
@@ -1284,8 +1290,7 @@ NDObject *Kernel::Load(void *addr, IntArrayRef *shape, DataType type) {
 }
 
 NDObject *Kernel::GlobalAccess(void *addr, IntArrayRef *shape, DataType type) {
-  auto obj = new NDGlobalAccess(addr, shape, type);
-  return obj;
+  return kernel_->global_accesses_.emplace_back(std::make_unique<NDGlobalAccess>(addr, shape, type)).get();
 }
 
 NDObject *Kernel::Load(void *addr, IntArrayRef *shape, IntArrayRef *stride, DataType type) {

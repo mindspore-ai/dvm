@@ -324,7 +324,7 @@ MixKernelBase::GenOut MixKernelBase::DoCodeGen(uint8_t *code_ptr, uint64_t core_
     while (true) {
       post_fusion_->local_mem_size_ = ub_end - ub_budget;
       VectorKernel::TileUpdate update;
-      post_fusion_->ShapeTiling(post_fusion_->AnalyzeTileSizeLimit(), 2, update);
+      post_fusion_->ShapeTiling(post_fusion_->AnalyzeTileSizeLimit(2), 2, update);
       auto tile_num = static_cast<uint64_t>(update.tile_num);
       auto subtile0 = (tile_num + 1) / 2;
       auto split_m = CeilDiv<uint64_t>(cube_op_->m0_, tile_num) * subtile0;

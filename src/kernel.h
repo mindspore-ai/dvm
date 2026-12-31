@@ -178,7 +178,7 @@ class VectorKernel : public VKernel {
   int MinType() const { return min_type_; }
   uint64_t LeadAlign() const { return lead_align_; }
   const DimArray &DimSpace() const { return dom_->nd_.dims(); }
-  int64_t AnalyzeTileSizeLimit() { return TileSizeLimit(Analyze()); }
+  int64_t AnalyzeTileSizeLimit(uint64_t core_limit = g_system.CoreNum()) { return TileSizeLimit(Analyze(), core_limit); }
 
   uint64_t ReserveCodeSize() const {
     auto res = objects_.size() * V_INSN_SIZE_MAX + tile_info_.code_reserve;
@@ -294,7 +294,7 @@ class VectorKernel : public VKernel {
   int GetTailDim() const { return tile_region_.tail_dim; }
 
   int64_t Analyze();
-  int64_t TileSizeLimit(int64_t live_peak);
+  int64_t TileSizeLimit(int64_t live_peak, uint64_t core_limit = g_system.CoreNum());
   void ShapeTiling(int64_t size_limit, int64_t core_limit, TileUpdate &update);
   bool TryDupTiling(const TileUpdate &update, int64_t tile_size_limit) {
     if (tile_region_.depth <= 1 || update.tile_num <= 256 || update.tile_size * 8 >= tile_size_limit ||

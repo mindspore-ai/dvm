@@ -1717,7 +1717,7 @@ void VectorKernel::AlignSimd(int64_t tile_size_limit) {
 
 uint8_t *VectorKernel::DoCodeGen(uint64_t core_limit, uint8_t *code_ptr, uint64_t code_reserve) {
   int64_t live_peak = Analyze();
-  int64_t tile_size_limit = TileSizeLimit(live_peak);
+  int64_t tile_size_limit = TileSizeLimit(live_peak, core_limit);
   TileUpdate update;
   ShapeTiling(tile_size_limit, core_limit, update);
   ApplyTiling(update);
@@ -2055,8 +2055,9 @@ int64_t VectorKernel::Analyze() {
 #endif // DVM_ARCH_GPU
 }
 
-int64_t VectorKernel::TileSizeLimit(int64_t live_peak) {
+int64_t VectorKernel::TileSizeLimit(int64_t live_peak, uint64_t core_limit) {
 #ifdef DVM_ARCH_GPU
+  (void)core_limit;
   const int64_t xbuf_mem_size = static_cast<int64_t>(local_mem_size_) - gpu::kGpuXbufReserved;
   int64_t peak_size = ITEM_SIZE[max_type_] * live_peak;
   return xbuf_mem_size / peak_size;
@@ -2076,7 +2077,7 @@ int64_t VectorKernel::TileSizeLimit(int64_t live_peak) {
   }
   const int64_t xbuf_mem_size = local_mem_size_ - ReserveCodeSize();
   int64_t init_size_limit = xbuf_mem_size / peak_size;
-  if (tile_size_ < init_size_limit * static_cast<int64_t>(g_system.CoreNum())) {
+  if (tile_size_ < init_size_limit * static_cast<int64_t>(core_limit)) {
     return init_size_limit;
   }
   auto lead_pointwise = [](const DimArray &dims, int depth) -> bool {

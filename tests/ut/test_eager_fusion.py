@@ -720,6 +720,41 @@ def test_skip_output(mode):
 
 
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
+@pytest.mark.parametrize('keep_sum', [True, False])
+def test_eager_reshape_after_reduction_cast(mode, keep_sum):
+    """An exchanged reduction must supply the dimensions of the cast feeding reshape."""
+    t = Tester(mode)
+    data = (np.arange(3 * 8 * 31).reshape(3, 8, 31) % 9 - 4).astype(np.float16) / 16
+    total = t.cast(t.sum(t.cast(t.load(data), 'float32'), [0], True), 'float16')
+    view = t.as_strided(total, [1, 248], [248, 1], 0)
+    result = t.add(view, 1.0)
+    expected = data.astype(np.float32).sum(axis=0, keepdims=True).astype(np.float16)
+    if keep_sum:
+        t.store_expect(total, expected, eps=0)
+    t.store_expect(result, expected.reshape(1, -1) + 1, eps=0)
+    assert t.run_check()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
+@pytest.mark.parametrize('mode', ['eager', 'eager:unify_ws'])
+@pytest.mark.parametrize('inplace', [True, False])
+def test_eager_sum_reuses_producer_branch(mode, inplace):
+    """A saved cast and another use of the reduction input must not form a self-load."""
+    t = Tester(mode)
+    data = (np.arange(256).reshape(4, 1, 64) % 9 - 4).astype(np.float16) / 16
+    value = t.abs(t.load(data))
+    total = t.cast(t.sum(t.cast(value, 'float32'), [1], True), 'float16')
+    result = t.add(value, total)
+    expected = np.abs(data)
+    t.store_expect(total, expected, eps=0)
+    store = t.store_expect(result, 2 * expected, eps=0)
+    if inplace:
+        t.set_store_inplace(store)
+    assert t.run_check()
+
+
+@arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='onecard', essential_mark='essential')
 def test_store_inplace():
     t = Tester("eager")
     # An odd width keeps both store addresses visible in the VM disassembly.
